@@ -1,0 +1,729 @@
+(() => {
+  const MOD_KEY = "ro-survivors.local-mod.cfg.v1";
+  const BACKUP_KEY = "ro-survivors.local-mod.last-backup.v1";
+  const CHARS_KEY = "ro-survivors.characters.v1";
+  const ACCOUNT_KEY = "ro-survivors.account.v1";
+  const PETS_KEY = "ro-survivors.pets.v1";
+  const ACH_KEY = "ro-survivors.achievements.v1";
+  const COS_KEY = "ro-survivors.cosmetics.v1";
+  const STAT_KEYS = ["str", "agi", "vit", "int", "dex", "luk"];
+  const MATERIALS_META = [
+    { id: 1010, name: "鈽岩石 (Phracon)" },
+    { id: 1011, name: "強化武器金屬-級數一 (Emveretarcon)" },
+    { id: 984, name: "神之金屬 (Oridecon)" },
+    { id: 985, name: "鋁 (Elunium)" },
+    { id: 7620, name: "濃縮神之金屬 (Enriched Oridecon)" },
+    { id: 7619, name: "濃縮鋁 (Enriched Elunium)" },
+    { id: 7555, name: "節慶線香 (Incense)" },
+  ];
+
+  const DEFAULT_CFG = {
+    infReroll: false,
+    baseExpMult: 1,
+    jobExpMult: 1,
+    gearDropMult: 1,
+    cardDropMult: 1,
+    unlockAllStages: false,
+    globalBonusStat: 0,
+    globalBonusTalent: 0,
+  };
+
+  function clampNum(v, min, max, fallback) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, n));
+  }
+
+  function loadCfg() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(MOD_KEY) || "null");
+      if (!raw || typeof raw !== "object") return { ...DEFAULT_CFG };
+      return {
+        infReroll: !!raw.infReroll,
+        baseExpMult: clampNum(raw.baseExpMult, 0.1, 1000, 1),
+        jobExpMult: clampNum(raw.jobExpMult, 0.1, 1000, 1),
+        gearDropMult: clampNum(raw.gearDropMult, 0.1, 1000, 1),
+        cardDropMult: clampNum(raw.cardDropMult, 0.1, 1000, 1),
+        unlockAllStages: !!raw.unlockAllStages,
+        globalBonusStat: Math.floor(clampNum(raw.globalBonusStat, 0, 99999, 0)),
+        globalBonusTalent: Math.floor(clampNum(raw.globalBonusTalent, 0, 9999, 0)),
+      };
+    } catch {
+      return { ...DEFAULT_CFG };
+    }
+  }
+
+  function saveCfg(next) {
+    cfg = { ...DEFAULT_CFG, ...next };
+    try {
+      localStorage.setItem(MOD_KEY, JSON.stringify(cfg));
+    } catch {}
+    return cfg;
+  }
+
+  function readJson(key, fallback) {
+    try {
+      const s = localStorage.getItem(key);
+      return s ? JSON.parse(s) : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  function statCostTo(val) {
+    let total = 0;
+    const target = Math.max(1, Math.min(99, Math.floor(Number(val) || 1)));
+    for (let a = 1; a < target; a++) total += Math.floor((a - 1) / 10) + 2;
+    return total;
+  }
+
+  function levelBaseStatBudget(lv) {
+    let total = 48;
+    const target = Math.max(1, Math.floor(Number(lv) || 1));
+    for (let a = 1; a < target; a++) total += Math.floor(a / 5) + 3;
+    return total;
+  }
+
+  function readMaxCharBonus() {
+    const chars = readJson(CHARS_KEY, []);
+    let maxStat = 0;
+    let maxTalent = 0;
+    if (Array.isArray(chars)) {
+      for (const ch of chars) {
+        if (!ch || typeof ch !== "object") continue;
+        const bs = Math.floor(Number(ch._modBonusStat) || 0);
+        const bt = Math.floor(Number(ch._modBonusTalent) || 0);
+        if (bs > maxStat) maxStat = bs;
+        if (bt > maxTalent) maxTalent = bt;
+      }
+    }
+    return { maxStat, maxTalent };
+  }
+
+  let cfg = loadCfg();
+  let activeChar = null;
+
+  const api = {
+    get: () => cfg,
+    set: (patch) => saveCfg({ ...cfg, ...patch }),
+    setActiveChar: (ch) => {
+      activeChar = ch && typeof ch === "object" ? ch : null;
+    },
+    getBonusStat: (charObj) => {
+      const target = charObj || activeChar;
+      const charVal = Math.floor(Number(target && target._modBonusStat) || 0);
+      const fromChars = target ? charVal : readMaxCharBonus().maxStat;
+      return Math.max(0, cfg.globalBonusStat, fromChars);
+    },
+    getBonusTalent: (charObj) => {
+      const target = charObj || activeChar;
+      const charVal = Math.floor(Number(target && target._modBonusTalent) || 0);
+      const fromChars = target ? charVal : readMaxCharBonus().maxTalent;
+      return Math.max(0, cfg.globalBonusTalent, fromChars);
+    },
+    toggle: () => togglePanel(),
+  };
+
+  globalThis.__RO_MOD = api;
+
+  // ---------- 存檔快照備份與匯出（100% 相容 save-transfer.js） ----------
+  const PROGRESS_KEYS = new Set([CHARS_KEY, ACCOUNT_KEY, PETS_KEY, ACH_KEY, COS_KEY]);
+  const CHAR_KEY_RE = /^ro-survivors\.(?:run|stages-seen)\.v1\.[\w-]{1,40}$/;
+
+  function collectSaveData() {
+    const data = {};
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k) continue;
+      if (PROGRESS_KEYS.has(k) || CHAR_KEY_RE.test(k)) {
+        try {
+          data[k] = JSON.parse(localStorage.getItem(k));
+        } catch {}
+      }
+    }
+    if (!Array.isArray(data[CHARS_KEY])) data[CHARS_KEY] = [];
+    return {
+      format: "ro-survivors-save",
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      data,
+    };
+  }
+
+  function snapshotBeforeEdit() {
+    try {
+      localStorage.setItem(BACKUP_KEY, JSON.stringify(collectSaveData()));
+    } catch {}
+  }
+
+  function restoreLastSnapshot() {
+    const snap = readJson(BACKUP_KEY, null);
+    if (!snap || !snap.data) return false;
+    const nextKeys = new Set(Object.keys(snap.data));
+    const currentKeys = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && (PROGRESS_KEYS.has(k) || CHAR_KEY_RE.test(k))) currentKeys.push(k);
+    }
+    for (const k of currentKeys) {
+      if (!nextKeys.has(k)) localStorage.removeItem(k);
+    }
+    for (const [k, v] of Object.entries(snap.data)) {
+      localStorage.setItem(k, JSON.stringify(v));
+    }
+    return true;
+  }
+
+  function downloadJson(obj, filename) {
+    const blob = new Blob([JSON.stringify(obj, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    try {
+      a.click();
+    } finally {
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    }
+  }
+
+  // ---------- UI 面板（預設完全隱藏，按 F9 開關） ----------
+  let panelEl = null;
+  let activeTab = "live";
+  let selectedCharId = "";
+  let cardSearch = "";
+  let onlyOwnedCards = false;
+  let statusMsg = "";
+
+  function ensureStyles() {
+    if (document.getElementById("ro-local-mod-style")) return;
+    const style = document.createElement("style");
+    style.id = "ro-local-mod-style";
+    style.textContent = [
+      "#ro-local-mod{position:fixed;top:24px;right:24px;z-index:2147483000;width:min(520px,calc(100vw - 32px));max-height:calc(100vh - 48px);display:flex;flex-direction:column;background:rgba(19,23,33,.96);color:#e6eaf2;border:1px solid rgba(148,163,184,.28);border-radius:10px;box-shadow:0 14px 36px rgba(0,0,0,.55);font:13px/1.45 'Microsoft JhengHei','Noto Sans TC',system-ui,sans-serif;user-select:text}",
+      "#ro-local-mod[hidden]{display:none}",
+      "#ro-local-mod *{box-sizing:border-box}",
+      "#ro-local-mod .rm-head{display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-bottom:1px solid rgba(148,163,184,.2);background:rgba(15,19,28,.9);border-radius:10px 10px 0 0}",
+      "#ro-local-mod .rm-title{font-weight:700;font-size:14px;color:#f8fafc;display:flex;align-items:center;gap:8px}",
+      "#ro-local-mod .rm-kbd{font-size:11px;padding:1px 6px;border-radius:4px;background:rgba(148,163,184,.18);color:#cbd5e1}",
+      "#ro-local-mod .rm-tabs{display:flex;gap:4px;padding:8px 12px 0;border-bottom:1px solid rgba(148,163,184,.2)}",
+      "#ro-local-mod .rm-tab{background:transparent;color:#94a3b8;border:none;border-bottom:2px solid transparent;padding:6px 10px;cursor:pointer;font-size:12px;font-weight:600}",
+      "#ro-local-mod .rm-tab.on{color:#f8fafc;border-bottom-color:#60a5fa}",
+      "#ro-local-mod .rm-body{padding:12px 14px;overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:10px}",
+      "#ro-local-mod .rm-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}",
+      "#ro-local-mod .rm-group{padding:10px;border:1px solid rgba(148,163,184,.16);border-radius:8px;background:rgba(30,36,50,.55);display:flex;flex-direction:column;gap:8px}",
+      "#ro-local-mod .rm-sec{font-size:12px;font-weight:700;color:#93c5fd}",
+      "#ro-local-mod label.rm-chk{display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:600}",
+      "#ro-local-mod input[type=number],#ro-local-mod input[type=text],#ro-local-mod select{background:#0f172a;color:#f8fafc;border:1px solid rgba(148,163,184,.32);border-radius:6px;padding:4px 8px;font-size:12px;outline:none}",
+      "#ro-local-mod input[type=number]{width:92px}",
+      "#ro-local-mod input:focus,#ro-local-mod select:focus{border-color:#60a5fa}",
+      "#ro-local-mod .rm-btn{background:#2563eb;color:#fff;border:none;border-radius:6px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer}",
+      "#ro-local-mod .rm-btn:hover{background:#1d4ed8}",
+      "#ro-local-mod .rm-btn.sub{background:rgba(148,163,184,.18);color:#e2e8f0}",
+      "#ro-local-mod .rm-btn.sub:hover{background:rgba(148,163,184,.28)}",
+      "#ro-local-mod .rm-btn.warn{background:#b45309}",
+      "#ro-local-mod .rm-btn.warn:hover{background:#92400e}",
+      "#ro-local-mod .rm-btn.xs{padding:2px 7px;font-size:11px}",
+      "#ro-local-mod .rm-grid6{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}",
+      "#ro-local-mod .rm-stat{display:flex;align-items:center;justify-content:space-between;gap:6px;background:rgba(15,23,42,.55);padding:5px 8px;border-radius:6px}",
+      "#ro-local-mod .rm-stat input{width:62px}",
+      "#ro-local-mod .rm-list{max-height:220px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;padding-right:4px}",
+      "#ro-local-mod .rm-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px;border-radius:6px;background:rgba(15,23,42,.5)}",
+      "#ro-local-mod .rm-muted{color:#94a3b8;font-size:11px}",
+      "#ro-local-mod .rm-msg{padding:7px 10px;border-radius:6px;background:rgba(34,197,94,.16);border:1px solid rgba(34,197,94,.35);color:#bbf7d0;font-size:12px}",
+    ].join("");
+    document.head.appendChild(style);
+  }
+
+  function esc(s) {
+    return String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  }
+
+  function getCardEntries() {
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    const acc = readJson(ACCOUNT_KEY, {});
+    const owned = (acc && acc.cards) || {};
+    const map = new Map();
+    if (bridge && bridge.cards) {
+      for (const [idStr, def] of Object.entries(bridge.cards)) {
+        const id = Number(idStr);
+        let name = "#" + id;
+        try {
+          if (typeof bridge.cardName === "function") name = bridge.cardName(id) || name;
+        } catch {}
+        map.set(id, { id, name, compound: def.compound || "", count: owned[id] || 0 });
+      }
+    }
+    for (const [idStr, cnt] of Object.entries(owned)) {
+      const id = Number(idStr);
+      if (!map.has(id)) map.set(id, { id, name: "卡片 #" + id, compound: "", count: cnt || 0 });
+    }
+    return [...map.values()].sort((a, b) => a.id - b.id);
+  }
+
+  function getStageUnlockPayload() {
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    const mvps = new Set();
+    const stories = new Set(["sunken_story"]);
+    if (bridge && Array.isArray(bridge.stages)) {
+      for (const st of bridge.stages) {
+        if (st && st.mvp && st.mvp.id) mvps.add(st.mvp.id);
+        if (st && st.story) stories.add(st.story);
+        if (st && st.id && !st.storyOnly) stories.add(st.id);
+      }
+    } else {
+      ["mastering", "golden_thief_bug", "drake", "kraken", "eddga", "moonlight", "baphomet", "doppleganger", "osiris", "orc_hero", "bacsojin"].forEach((m) => mvps.add(m));
+      ["prontera", "sewer", "sunken", "sunken_story", "byalan", "payon", "payon_cave", "geffen", "goblin_camp", "goblin_throne", "pyramid", "orc_village", "labyrinth", "louyang"].forEach((s) => stories.add(s));
+    }
+    return { mvps: [...mvps], stages: [...stories] };
+  }
+
+  function renderMultRow(key, label, presets) {
+    const val = cfg[key];
+    return `<div class="rm-row">
+      <span>${label}</span>
+      <div class="rm-row" style="gap:4px">
+        ${presets.map((p) => `<button type="button" class="rm-btn xs ${val === p ? "" : "sub"}" data-mult="${key}" data-val="${p}">${p}x</button>`).join("")}
+        <input type="number" step="0.5" min="0.1" max="1000" data-mult-input="${key}" value="${val}" style="width:72px">
+      </div>
+    </div>`;
+  }
+
+  function renderLiveTab() {
+    return `
+      <div class="rm-group">
+        <div class="rm-sec">戰鬥與選卡即時修改（立刻生效，不需重整）</div>
+        <label class="rm-chk"><input type="checkbox" data-cfg-chk="infReroll" ${cfg.infReroll ? "checked" : ""}>無限翻牌（升級選卡與寶箱翻牌顯示 ∞ 且不扣次數）</label>
+        <label class="rm-chk"><input type="checkbox" data-cfg-chk="unlockAllStages" ${cfg.unlockAllStages ? "checked" : ""}>無視關卡門檻（所有關卡無視戰力、Job 等級與前置限制）</label>
+      </div>
+      <div class="rm-group">
+        <div class="rm-sec">經驗與掉寶倍率（外部角色 Base / Job 經驗，非場內升級經驗）</div>
+        ${renderMultRow("baseExpMult", "Base 經驗倍率", [1, 2, 5, 10, 50])}
+        ${renderMultRow("jobExpMult", "Job 經驗倍率", [1, 2, 5, 10, 50])}
+        ${renderMultRow("gearDropMult", "裝備掉寶倍率", [1, 2, 5, 10, 20])}
+        ${renderMultRow("cardDropMult", "卡片／寵物蛋掉率", [1, 2, 5, 10, 50])}
+      </div>
+      <div class="rm-row">
+        <span class="rm-muted">設定自動儲存於本機瀏覽器，切回 1x 即恢復原版數值。</span>
+        <button type="button" class="rm-btn sub" id="rm-reset-live">全部恢復原版 (1x)</button>
+      </div>
+    `;
+  }
+
+  function renderCharTab() {
+    const chars = readJson(CHARS_KEY, []);
+    if (!Array.isArray(chars) || !chars.length) {
+      return `<div class="rm-group"><div class="rm-muted">目前尚無角色存檔，請先在遊戲內建立角色後再開啟修改器。</div></div>`;
+    }
+    if (!selectedCharId || !chars.some((c) => c.id === selectedCharId)) {
+      selectedCharId = chars[0].id;
+    }
+    const ch = chars.find((c) => c.id === selectedCharId) || chars[0];
+    const st = ch.stats || { str: 1, agi: 1, vit: 1, int: 1, dex: 1, luk: 1 };
+    const bonusStat = Math.floor(Number(ch._modBonusStat) || 0);
+    const bonusTalent = Math.floor(Number(ch._modBonusTalent) || 0);
+    const spent = STAT_KEYS.reduce((sum, k) => sum + statCostTo(st[k] ?? 1), 0);
+    const budget = levelBaseStatBudget(ch.level ?? 1) + Math.max(bonusStat, cfg.globalBonusStat);
+    const freeStat = budget - spent;
+
+    return `
+      <div class="rm-group">
+        <div class="rm-row">
+          <span class="rm-sec">選擇角色</span>
+          <select id="rm-char-select" style="flex:1;max-width:300px">
+            ${chars.map((c) => `<option value="${esc(c.id)}" ${c.id === ch.id ? "selected" : ""}>${esc(c.name)} · ${esc(c.job)} (Lv.${c.level ?? 1} / Job.${c.jobLevel ?? 1})</option>`).join("")}
+          </select>
+        </div>
+        <div class="rm-row">
+          <label>Base 等級 <input type="number" id="rm-ch-lv" min="1" max="99" value="${ch.level ?? 1}"></label>
+          <label>Job 等級 <input type="number" id="rm-ch-jlv" min="1" max="70" value="${ch.jobLevel ?? 1}"></label>
+        </div>
+        <div class="rm-row">
+          <label>額外素質點數 <input type="number" id="rm-ch-bstat" min="0" max="99999" value="${bonusStat}"></label>
+          <label>額外 Job 天賦點數 <input type="number" id="rm-ch-btalent" min="0" max="9999" value="${bonusTalent}"></label>
+        </div>
+        <div class="rm-muted">目前剩餘素質點數估算：<b>${freeStat}</b>（若六維點高，套用時會自動補足額外素質點數，避免被遊戲重置）。</div>
+      </div>
+      <div class="rm-group">
+        <div class="rm-row">
+          <span class="rm-sec">六維能力素質（1～99）</span>
+          <div class="rm-row" style="gap:4px">
+            <button type="button" class="rm-btn xs sub" id="rm-stat-50">全設 50</button>
+            <button type="button" class="rm-btn xs sub" id="rm-stat-99">全設 99</button>
+          </div>
+        </div>
+        <div class="rm-grid6">
+          ${STAT_KEYS.map((k) => `<div class="rm-stat"><b>${k.toUpperCase()}</b><input type="number" data-ch-stat="${k}" min="1" max="99" value="${st[k] ?? 1}"></div>`).join("")}
+        </div>
+      </div>
+      <div class="rm-group">
+        <div class="rm-row">
+          <div>
+            <div class="rm-sec">關卡進度解鎖</div>
+            <div class="rm-muted">一鍵寫入所有關卡與 MVP 通關紀錄（不影響尚未轉職角色的城堡進度）。</div>
+          </div>
+          <button type="button" class="rm-btn sub" id="rm-unlock-stages">寫入全關卡解鎖</button>
+        </div>
+      </div>
+      <div class="rm-row">
+        <span class="rm-muted">修改存檔前會自動保留備份，點套用後頁面會重新整理生效。</span>
+        <button type="button" class="rm-btn" id="rm-save-char">套用角色修改並重整</button>
+      </div>
+    `;
+  }
+
+  function renderAccountTab() {
+    const acc = readJson(ACCOUNT_KEY, { kafra: 0, dust: 0, materials: {}, cards: {}, inventory: [], unlocks: [] });
+    const mats = acc.materials || {};
+    const cards = getCardEntries();
+    const q = cardSearch.trim().toLowerCase();
+    const filtered = cards.filter((c) => {
+      if (onlyOwnedCards && !(c.count > 0)) return false;
+      if (!q) return true;
+      return String(c.id).includes(q) || c.name.toLowerCase().includes(q) || c.compound.toLowerCase().includes(q);
+    });
+
+    return `
+      <div class="rm-group">
+        <div class="rm-sec">帳號共通點數</div>
+        <div class="rm-row">
+          <label>卡普拉點數 <input type="number" id="rm-acc-kafra" min="0" max="999999999" value="${acc.kafra ?? 0}" style="width:120px"></label>
+          <div class="rm-row" style="gap:4px">
+            <button type="button" class="rm-btn xs sub" data-add-input="rm-acc-kafra" data-add="10000">+1萬</button>
+            <button type="button" class="rm-btn xs sub" data-add-input="rm-acc-kafra" data-add="100000">+10萬</button>
+          </div>
+        </div>
+        <div class="rm-row">
+          <label>粉塵 (Dust) <input type="number" id="rm-acc-dust" min="0" max="999999999" value="${acc.dust ?? 0}" style="width:120px"></label>
+          <div class="rm-row" style="gap:4px">
+            <button type="button" class="rm-btn xs sub" data-add-input="rm-acc-dust" data-add="1000">+1千</button>
+            <button type="button" class="rm-btn xs sub" data-add-input="rm-acc-dust" data-add="10000">+1萬</button>
+          </div>
+        </div>
+      </div>
+      <div class="rm-group">
+        <div class="rm-row">
+          <span class="rm-sec">精煉與強化材料</span>
+          <button type="button" class="rm-btn xs sub" id="rm-mat-999">精煉礦石全設 999</button>
+        </div>
+        <div class="rm-list" style="max-height:150px">
+          ${MATERIALS_META.map((m) => `<div class="rm-item">
+            <span>${esc(m.name)} <span class="rm-muted">#${m.id}</span></span>
+            <input type="number" data-mat-id="${m.id}" min="0" max="99999" value="${mats[m.id] ?? 0}" style="width:82px">
+          </div>`).join("")}
+        </div>
+      </div>
+      <div class="rm-group">
+        <div class="rm-row">
+          <span class="rm-sec">卡片庫存（共 ${cards.length} 種）</span>
+          <div class="rm-row" style="gap:4px">
+            <button type="button" class="rm-btn xs sub" id="rm-card-all1">全部卡片各 +1</button>
+          </div>
+        </div>
+        <div class="rm-row">
+          <input type="text" id="rm-card-search" placeholder="搜尋卡名 / 部位 / ID..." value="${esc(cardSearch)}" style="flex:1">
+          <label class="rm-chk" style="font-weight:400"><input type="checkbox" id="rm-card-owned" ${onlyOwnedCards ? "checked" : ""}>只看已擁有</label>
+        </div>
+        <div class="rm-list">
+          ${filtered.slice(0, 120).map((c) => `<div class="rm-item">
+            <span>${esc(c.name)} <span class="rm-muted">#${c.id}${c.compound ? " · " + esc(c.compound) : ""}</span></span>
+            <input type="number" data-card-id="${c.id}" min="0" max="9999" value="${c.count}" style="width:74px">
+          </div>`).join("") || `<div class="rm-muted">找不到符合條件的卡片。</div>`}
+          ${filtered.length > 120 ? `<div class="rm-muted">僅顯示前 120 筆，請輸入關鍵字縮小範圍。</div>` : ""}
+        </div>
+      </div>
+      <div class="rm-row">
+        <span class="rm-muted">點套用後會寫入帳號存檔並重新整理生效。</span>
+        <button type="button" class="rm-btn" id="rm-save-acc">套用資源與卡片並重整</button>
+      </div>
+    `;
+  }
+
+  function renderTransferTab() {
+    const hasBackup = !!localStorage.getItem(BACKUP_KEY);
+    return `
+      <div class="rm-group">
+        <div class="rm-sec">存檔匯出／匯入（桌機 ↔ 筆電搬移）</div>
+        <div class="rm-muted">匯出的 JSON 格式與遊戲內建「選角畫面 → 匯入存檔」100% 相容，包含角色六維與額外素質／天賦點數。</div>
+        <div class="rm-row">
+          <button type="button" class="rm-btn" id="rm-export-json">匯出完整存檔 JSON</button>
+          <button type="button" class="rm-btn sub" id="rm-import-json">匯入存檔 JSON</button>
+          <input type="file" id="rm-import-file" accept=".json,application/json" hidden>
+        </div>
+      </div>
+      <div class="rm-group">
+        <div class="rm-sec">防呆安全還原</div>
+        <div class="rm-muted">每次透過本修改器套用存檔變更前，都會自動保留修改前的完整快照。</div>
+        <div class="rm-row">
+          <button type="button" class="rm-btn warn" id="rm-restore-snap" ${hasBackup ? "" : "disabled style='opacity:.5;cursor:not-allowed'"}>還原上次修改前的備份並重整</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderPanel() {
+    if (!panelEl) return;
+    const tabs = [
+      ["live", "即時金手指"],
+      ["char", "角色素質與關卡"],
+      ["acc", "點數／材料／卡片"],
+      ["transfer", "存檔匯出與還原"],
+    ];
+    let bodyHtml = "";
+    if (activeTab === "live") bodyHtml = renderLiveTab();
+    else if (activeTab === "char") bodyHtml = renderCharTab();
+    else if (activeTab === "acc") bodyHtml = renderAccountTab();
+    else bodyHtml = renderTransferTab();
+
+    panelEl.innerHTML = `
+      <div class="rm-head">
+        <div class="rm-title">RO 單機修改面板 <span class="rm-kbd">F9 開關</span></div>
+        <button type="button" class="rm-btn xs sub" id="rm-close">關閉</button>
+      </div>
+      <div class="rm-tabs">
+        ${tabs.map(([id, label]) => `<button type="button" class="rm-tab ${activeTab === id ? "on" : ""}" data-tab="${id}">${label}</button>`).join("")}
+      </div>
+      <div class="rm-body">
+        ${statusMsg ? `<div class="rm-msg">${esc(statusMsg)}</div>` : ""}
+        ${bodyHtml}
+      </div>
+    `;
+    bindPanelEvents();
+  }
+
+  function setStatus(msg) {
+    statusMsg = msg;
+    renderPanel();
+  }
+
+  function bindPanelEvents() {
+    if (!panelEl) return;
+    panelEl.querySelector("#rm-close")?.addEventListener("click", () => togglePanel(false));
+    panelEl.querySelectorAll("[data-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        activeTab = btn.dataset.tab;
+        statusMsg = "";
+        renderPanel();
+      });
+    });
+
+    panelEl.querySelectorAll("[data-cfg-chk]").forEach((el) => {
+      el.addEventListener("change", () => {
+        api.set({ [el.dataset.cfgChk]: el.checked });
+        setStatus("已即時更新設定。");
+      });
+    });
+    panelEl.querySelectorAll("[data-mult]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        api.set({ [btn.dataset.mult]: Number(btn.dataset.val) });
+        renderPanel();
+      });
+    });
+    panelEl.querySelectorAll("[data-mult-input]").forEach((inp) => {
+      inp.addEventListener("change", () => {
+        api.set({ [inp.dataset.multInput]: clampNum(inp.value, 0.1, 1000, 1) });
+        renderPanel();
+      });
+    });
+    panelEl.querySelector("#rm-reset-live")?.addEventListener("click", () => {
+      api.set({ infReroll: false, baseExpMult: 1, jobExpMult: 1, gearDropMult: 1, cardDropMult: 1, unlockAllStages: false });
+      setStatus("已將即時金手指全部恢復為原版預設。");
+    });
+
+    panelEl.querySelector("#rm-char-select")?.addEventListener("change", (e) => {
+      selectedCharId = e.target.value;
+      statusMsg = "";
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-stat-50")?.addEventListener("click", () => {
+      panelEl.querySelectorAll("[data-ch-stat]").forEach((i) => (i.value = "50"));
+    });
+    panelEl.querySelector("#rm-stat-99")?.addEventListener("click", () => {
+      panelEl.querySelectorAll("[data-ch-stat]").forEach((i) => (i.value = "99"));
+    });
+    panelEl.querySelector("#rm-unlock-stages")?.addEventListener("click", () => {
+      const chars = readJson(CHARS_KEY, []);
+      const idx = chars.findIndex((c) => c.id === selectedCharId);
+      if (idx < 0) return;
+      snapshotBeforeEdit();
+      const payload = getStageUnlockPayload();
+      const ch = chars[idx];
+      ch.mvpsDefeated = [...new Set([...(ch.mvpsDefeated || []), ...payload.mvps])];
+      ch.stagesCleared = [...new Set([...(ch.stagesCleared || []), ...payload.stages])];
+      localStorage.setItem(CHARS_KEY, JSON.stringify(chars));
+      setStatus("已寫入全關卡與 MVP 解鎖紀錄，重新整理中…");
+      setTimeout(() => location.reload(), 400);
+    });
+    panelEl.querySelector("#rm-save-char")?.addEventListener("click", () => {
+      const chars = readJson(CHARS_KEY, []);
+      const idx = chars.findIndex((c) => c.id === selectedCharId);
+      if (idx < 0) return;
+      snapshotBeforeEdit();
+      const ch = chars[idx];
+      const nextLv = Math.floor(clampNum(panelEl.querySelector("#rm-ch-lv").value, 1, 99, ch.level ?? 1));
+      const nextJlv = Math.floor(clampNum(panelEl.querySelector("#rm-ch-jlv").value, 1, 70, ch.jobLevel ?? 1));
+      let nextBStat = Math.floor(clampNum(panelEl.querySelector("#rm-ch-bstat").value, 0, 99999, 0));
+      const nextBTalent = Math.floor(clampNum(panelEl.querySelector("#rm-ch-btalent").value, 0, 9999, 0));
+      const nextStats = { ...(ch.stats || {}) };
+      panelEl.querySelectorAll("[data-ch-stat]").forEach((i) => {
+        nextStats[i.dataset.chStat] = Math.floor(clampNum(i.value, 1, 99, 1));
+      });
+      const spent = STAT_KEYS.reduce((s, k) => s + statCostTo(nextStats[k]), 0);
+      const baseBudget = levelBaseStatBudget(nextLv);
+      if (baseBudget + nextBStat < spent) {
+        nextBStat = spent - baseBudget;
+      }
+      ch.level = nextLv;
+      ch.jobLevel = nextJlv;
+      ch.stats = nextStats;
+      ch._modBonusStat = nextBStat;
+      ch._modBonusTalent = nextBTalent;
+      localStorage.setItem(CHARS_KEY, JSON.stringify(chars));
+      setStatus("已儲存角色修改，重新整理中…");
+      setTimeout(() => location.reload(), 400);
+    });
+
+    panelEl.querySelectorAll("[data-add-input]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const inp = panelEl.querySelector("#" + btn.dataset.addInput);
+        if (!inp) return;
+        inp.value = String((Number(inp.value) || 0) + Number(btn.dataset.add));
+      });
+    });
+    panelEl.querySelector("#rm-mat-999")?.addEventListener("click", () => {
+      panelEl.querySelectorAll("[data-mat-id]").forEach((i) => {
+        if (Number(i.dataset.matId) !== 7555) i.value = "999";
+      });
+    });
+    panelEl.querySelector("#rm-card-search")?.addEventListener("input", (e) => {
+      cardSearch = e.target.value;
+      const pos = e.target.selectionStart;
+      renderPanel();
+      const nextInp = panelEl.querySelector("#rm-card-search");
+      if (nextInp) {
+        nextInp.focus();
+        nextInp.setSelectionRange(pos, pos);
+      }
+    });
+    panelEl.querySelector("#rm-card-owned")?.addEventListener("change", (e) => {
+      onlyOwnedCards = e.target.checked;
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-card-all1")?.addEventListener("click", () => {
+      const acc = readJson(ACCOUNT_KEY, { inventory: [], cards: {}, kafra: 0, materials: {}, unlocks: [], dust: 0 });
+      snapshotBeforeEdit();
+      acc.cards = acc.cards || {};
+      for (const entry of getCardEntries()) {
+        acc.cards[entry.id] = (acc.cards[entry.id] || 0) + 1;
+      }
+      localStorage.setItem(ACCOUNT_KEY, JSON.stringify(acc));
+      setStatus("已為全部卡片各 +1 張，重新整理中…");
+      setTimeout(() => location.reload(), 400);
+    });
+    panelEl.querySelector("#rm-save-acc")?.addEventListener("click", () => {
+      const acc = readJson(ACCOUNT_KEY, { inventory: [], cards: {}, kafra: 0, materials: {}, unlocks: [], dust: 0 });
+      snapshotBeforeEdit();
+      acc.kafra = Math.floor(clampNum(panelEl.querySelector("#rm-acc-kafra").value, 0, 999999999, acc.kafra ?? 0));
+      acc.dust = Math.floor(clampNum(panelEl.querySelector("#rm-acc-dust").value, 0, 999999999, acc.dust ?? 0));
+      acc.materials = { ...(acc.materials || {}) };
+      panelEl.querySelectorAll("[data-mat-id]").forEach((i) => {
+        const v = Math.floor(clampNum(i.value, 0, 99999, 0));
+        if (v > 0) acc.materials[i.dataset.matId] = v;
+        else delete acc.materials[i.dataset.matId];
+      });
+      acc.cards = { ...(acc.cards || {}) };
+      panelEl.querySelectorAll("[data-card-id]").forEach((i) => {
+        const v = Math.floor(clampNum(i.value, 0, 9999, 0));
+        if (v > 0) acc.cards[i.dataset.cardId] = v;
+        else delete acc.cards[i.dataset.cardId];
+      });
+      localStorage.setItem(ACCOUNT_KEY, JSON.stringify(acc));
+      setStatus("已儲存帳號資源與卡片，重新整理中…");
+      setTimeout(() => location.reload(), 400);
+    });
+
+    panelEl.querySelector("#rm-export-json")?.addEventListener("click", () => {
+      const save = collectSaveData();
+      const stamp = save.exportedAt.replace(/[:.]/g, "-");
+      downloadJson(save, "ro-survivors-save-" + stamp + ".json");
+      setStatus("已下載完整存檔 JSON（可直接傳至筆電匯入）。");
+    });
+    const fileInp = panelEl.querySelector("#rm-import-file");
+    panelEl.querySelector("#rm-import-json")?.addEventListener("click", () => fileInp?.click());
+    fileInp?.addEventListener("change", async () => {
+      const f = fileInp.files && fileInp.files[0];
+      if (!f) return;
+      try {
+        const parsed = JSON.parse(await f.text());
+        if (!parsed || parsed.format !== "ro-survivors-save" || !parsed.data) {
+          setStatus("檔案格式不符，請選擇正確的 ro-survivors 存檔 JSON。");
+          return;
+        }
+        snapshotBeforeEdit();
+        const nextKeys = new Set(Object.keys(parsed.data));
+        const cur = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && (PROGRESS_KEYS.has(k) || CHAR_KEY_RE.test(k))) cur.push(k);
+        }
+        for (const k of cur) if (!nextKeys.has(k)) localStorage.removeItem(k);
+        for (const [k, v] of Object.entries(parsed.data)) localStorage.setItem(k, JSON.stringify(v));
+        setStatus("匯入成功，重新整理中…");
+        setTimeout(() => location.reload(), 400);
+      } catch (err) {
+        setStatus("匯入失敗：" + (err && err.message ? err.message : String(err)));
+      }
+    });
+    panelEl.querySelector("#rm-restore-snap")?.addEventListener("click", () => {
+      if (restoreLastSnapshot()) {
+        setStatus("已還原修改前的存檔備份，重新整理中…");
+        setTimeout(() => location.reload(), 400);
+      }
+    });
+  }
+
+  function ensurePanel() {
+    if (panelEl) return panelEl;
+    ensureStyles();
+    panelEl = document.createElement("div");
+    panelEl.id = "ro-local-mod";
+    panelEl.hidden = true;
+    ["keydown", "keyup", "keypress", "mousedown", "pointerdown", "wheel"].forEach((ev) => {
+      panelEl.addEventListener(ev, (e) => {
+        if (ev === "keydown" && (e.key === "F9" || e.key === "Escape")) return;
+        e.stopPropagation();
+      });
+    });
+    document.body.appendChild(panelEl);
+    return panelEl;
+  }
+
+  function togglePanel(force) {
+    if (!document.body) return;
+    const el = ensurePanel();
+    const show = typeof force === "boolean" ? force : el.hidden;
+    el.hidden = !show;
+    if (show) {
+      statusMsg = "";
+      renderPanel();
+    }
+  }
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "F9") {
+      e.preventDefault();
+      e.stopPropagation();
+      togglePanel();
+    } else if (e.key === "Escape" && panelEl && !panelEl.hidden) {
+      e.preventDefault();
+      e.stopPropagation();
+      togglePanel(false);
+    }
+  }, true);
+
+  if (typeof location !== "undefined" && new URLSearchParams(location.search).get("mod") === "1") {
+    window.addEventListener("DOMContentLoaded", () => togglePanel(true));
+  }
+})();

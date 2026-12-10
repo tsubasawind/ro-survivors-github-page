@@ -1,0 +1,283 @@
+import { copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { GAME_DIRECTORY } from "./game-content.mjs";
+import { renderWorker } from "./stage-pages.mjs";
+
+// 於 GitHub Pages 部署的 Stage the game 之後執行：
+// 只修改暫存發布資料夾，不改動倉庫內原始遊戲檔，避免 Sync fork 衝突。
+
+function applyReplace(code, label, regex, replacer) {
+  let hits = 0;
+  const next = code.replace(regex, (...args) => {
+    hits++;
+    return typeof replacer === "function" ? replacer(...args) : replacer;
+  });
+  if (hits === 0) {
+    console.warn(`[local-mod] 警告：未命中補丁「${label}」（已略過，不影響遊戲本體）`);
+    return { code, ok: false };
+  }
+  console.log(`[local-mod] 已套用「${label}」（命中 ${hits} 處）`);
+  return { code: next, ok: true };
+}
+
+function patchMainBundle(code) {
+  let out = code;
+  const results = [];
+
+  // 1. Base EXP 與 Job EXP 獨立倍率（不影響副本場內等級經驗）
+  results.push(
+    applyReplace(
+      out,
+      "Base/Job 經驗獨立倍率",
+      /kill\(([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)\)\{const ([a-zA-Z_$][\w$]*)=\2\*this\.baseMult\*([a-zA-Z_$][\w$]*)\(this\.level,\1\);this\.base\+=\3,\[this\.level,this\.exp\]=([a-zA-Z_$][\w$]*)\(this\.level,this\.exp,\3,([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)\),this\.jobCounted!==this\.job&&this\.addJob\(this\.job-this\.jobCounted\);const ([a-zA-Z_$][\w$]*)=this\.jobLevel-this\.jobCap,([a-zA-Z_$][\w$]*)=\3\*([a-zA-Z_$][\w$]*)\*this\.jobMult\*\(\8<0\?1:this\.jobDecay\*\*\(\8\+1\)\);this\.job\+=\9,this\.addJob\(\9\)\}/,
+      (_, e, t, s, eb, Qu, Zr, kh, n, o, NL) =>
+        `kill(${e},${t}){const __m=globalThis.__RO_MOD?.get?.(),__raw=${t}*this.baseMult*${eb}(this.level,${e}),${s}=__raw*(__m?.baseExpMult??1);this.base+=${s},[this.level,this.exp]=${Qu}(this.level,this.exp,${s},${Zr},${kh}),this.jobCounted!==this.job&&this.addJob(this.job-this.jobCounted);const ${n}=this.jobLevel-this.jobCap,${o}=__raw*${NL}*this.jobMult*(${n}<0?1:this.jobDecay**(${n}+1))*(__m?.jobExpMult??1);this.job+=${o},this.addJob(${o})}`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 2. 裝備掉寶倍率與卡片／寵物蛋掉率倍率
+  results.push(
+    applyReplace(
+      out,
+      "裝備掉寶倍率",
+      /const ([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)\[e\.def\.id\],([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)\(this\.difficulty\),/,
+      (_, o, dg, i, Dr) =>
+        `const ${o}=${dg}[e.def.id],__rmBase=${Dr}(this.difficulty),${i}=__rmBase*(globalThis.__RO_MOD?.get?.().gearDropMult??1),`
+    )
+  );
+  out = results.at(-1).code;
+
+  results.push(
+    applyReplace(
+      out,
+      "卡片／寵物蛋掉率倍率",
+      /const ([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)\*\(this\.coop&&!e\.elite&&!e\.def\.boss\?1\/this\.coop\.partyScale\(\)\.count:1\),/,
+      (_, c) =>
+        `const ${c}=__rmBase*(globalThis.__RO_MOD?.get?.().cardDropMult??1)*(this.coop&&!e.elite&&!e.def.boss?1/this.coop.partyScale().count:1),`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 3. 無限翻牌（升級選卡＋寶箱翻牌，整手重抽＋單張重抽）
+  results.push(
+    applyReplace(
+      out,
+      "無限翻牌：寶箱整手重抽",
+      /rerollChest\(e=\[\]\)\{return this\.perksLeft\.reroll<=0\?null:\(this\.perksLeft\.reroll--,([a-zA-Z_$][\w$]*)\(\(\)=>this\.rollChest\(\),e,([a-zA-Z_$][\w$]*),t=>t\.item\)\)\}/,
+      (_, aM, eM) =>
+        `rerollChest(e=[]){const __inf=!!globalThis.__RO_MOD?.get?.().infReroll;return !__inf&&this.perksLeft.reroll<=0?null:(__inf||this.perksLeft.reroll--,${aM}(()=>this.rollChest(),e,${eM},t=>t.item))}`
+    )
+  );
+  out = results.at(-1).code;
+
+  results.push(
+    applyReplace(
+      out,
+      "無限翻牌：寶箱單張重抽",
+      /rerollChestCard\(e\)\{if\(this\.perksLeft\.reroll_card<=0\|\|!this\.canRerollChestCard\(e\)\)return null;const t=this\.deityLearned\(\),s=this\.chestOpts\(\),n=([a-zA-Z_$][\w$]*)\(\(\)=>this\.runItems\.rollSlot\(e\.slot,t,s\),e,([a-zA-Z_$][\w$]*)\);return n&&this\.perksLeft\.reroll_card--,n\}/,
+      (_, tM, eM) =>
+        `rerollChestCard(e){const __inf=!!globalThis.__RO_MOD?.get?.().infReroll;if((!__inf&&this.perksLeft.reroll_card<=0)||!this.canRerollChestCard(e))return null;const t=this.deityLearned(),s=this.chestOpts(),n=${tM}(()=>this.runItems.rollSlot(e.slot,t,s),e,${eM});return n&&!__inf&&this.perksLeft.reroll_card--,n}`
+    )
+  );
+  out = results.at(-1).code;
+
+  results.push(
+    applyReplace(
+      out,
+      "無限翻牌：升級整手重抽",
+      /rerollDeck\(e=\[\]\)\{return this\.perksLeft\.reroll<=0\?null:\(this\.perksLeft\.reroll--,([a-zA-Z_$][\w$]*)\(\(\)=>this\.rollChoices\(\),e,([a-zA-Z_$][\w$]*),t=>t\.id\)\)\}/,
+      (_, aM, ZS) =>
+        `rerollDeck(e=[]){const __inf=!!globalThis.__RO_MOD?.get?.().infReroll;return !__inf&&this.perksLeft.reroll<=0?null:(__inf||this.perksLeft.reroll--,${aM}(()=>this.rollChoices(),e,${ZS},t=>t.id))}`
+    )
+  );
+  out = results.at(-1).code;
+
+  results.push(
+    applyReplace(
+      out,
+      "無限翻牌：升級單張重抽",
+      /rerollCard\(e\)\{if\(this\.perksLeft\.reroll_card<=0\|\|!this\.canRerollCard\(e\)\)return null;/,
+      `rerollCard(e){const __inf=!!globalThis.__RO_MOD?.get?.().infReroll;if((!__inf&&this.perksLeft.reroll_card<=0)||!this.canRerollCard(e))return null;`
+    )
+  );
+  out = results.at(-1).code;
+
+  results.push(
+    applyReplace(
+      out,
+      "無限翻牌：升級單張不扣次數",
+      /return n&&this\.perksLeft\.reroll_card--,n\}banishCard\(/,
+      `return n&&!__inf&&this.perksLeft.reroll_card--,n}banishCard(`
+    )
+  );
+  out = results.at(-1).code;
+
+  results.push(
+    applyReplace(
+      out,
+      "無限翻牌：選卡按鈕顯示與解鎖",
+      /([a-zA-Z_$][\w$]*)=a\.perksLeft,([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)=>\(a\.perksMax\[\3\]\?\?0\)>0,([a-zA-Z_$][\w$]*)=\2\("reroll"\)\?\[\{label:d\("Reroll deck"\),title:d\("Cambia todas las cartas por otras nuevas\."\),(left:\1\.reroll,disabled:\1\.reroll<=0)/g,
+      (_, o, i, c, r) =>
+        `__inf=!!globalThis.__RO_MOD?.get?.().infReroll,${o}=a.perksLeft,${i}=${c}=>(__inf&&(${c}==="reroll"||${c}==="reroll_card"))||(a.perksMax[${c}]??0)>0,${r}=${i}("reroll")?[{label:d("Reroll deck"),title:d("Cambia todas las cartas por otras nuevas."),left:__inf?"∞":${o}.reroll,disabled:!__inf&&${o}.reroll<=0`
+    )
+  );
+  out = results.at(-1).code;
+
+  results.push(
+    applyReplace(
+      out,
+      "無限翻牌：單張按鈕顯示與解鎖",
+      /left:([a-zA-Z_$][\w$]*)\.reroll_card,disabled:\1\.reroll_card<=0/g,
+      (_, o) => `left:__inf?"∞":${o}.reroll_card,disabled:!__inf&&${o}.reroll_card<=0`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 4. 關卡解鎖（無視戰力／Job 等級／前置門檻）
+  results.push(
+    applyReplace(
+      out,
+      "無視關卡門檻開關",
+      /return\{needMvp:([a-zA-Z_$][\w$]*),mvpOk:([a-zA-Z_$][\w$]*),gsOk:([a-zA-Z_$][\w$]*),jobOk:([a-zA-Z_$][\w$]*),unlocked:\2&&\3&&\4,cleared:([a-zA-Z_$][\w$]*\([^)]+\)),storyOk:([a-zA-Z_$][\w$]*),closed:([a-zA-Z_$][\w$]*)\}/,
+      (_, needMvp, mvpOk, gsOk, jobOk, cleared, storyOk, closed) =>
+        `return globalThis.__RO_MOD?.get?.().unlockAllStages?{needMvp:${needMvp},mvpOk:!0,gsOk:!0,jobOk:!0,unlocked:!0,cleared:${cleared},storyOk:!0,closed:${closed}}:{needMvp:${needMvp},mvpOk:${mvpOk},gsOk:${gsOk},jobOk:${jobOk},unlocked:${mvpOk}&&${gsOk}&&${jobOk},cleared:${cleared},storyOk:${storyOk},closed:${closed}}`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 5. 多角色上下文掛鉤（BI 正規化與 st 查詢目前角色）
+  results.push(
+    applyReplace(
+      out,
+      "角色驗證上下文掛鉤",
+      /function BI\(a\)\{const e=\{/,
+      `function BI(a){globalThis.__RO_MOD?.setActiveChar?.(a);const e={`
+    )
+  );
+  out = results.at(-1).code;
+
+  results.push(
+    applyReplace(
+      out,
+      "目前操作角色上下文掛鉤",
+      /function st\(a\)\{return js\(\)\.find\(e=>e\.id===a\)\}/,
+      `function st(a){const __c=js().find(e=>e.id===a);return __c&&globalThis.__RO_MOD?.setActiveChar?.(__c),__c}`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 6. 橋接遊戲內建卡片／關卡中文資料表給 F9 面板使用
+  results.push(
+    applyReplace(
+      out,
+      "遊戲資料表橋接",
+      /LV\(\)\.catch\(/,
+      `globalThis.__RO_MOD_BRIDGE={cards:Zt,cardName:jt,stages:We,stageName:Th,materials:Ut,monsters:Xe};LV().catch(`
+    )
+  );
+  out = results.at(-1).code;
+
+  return { code: out, okCount: results.filter((r) => r.ok).length, total: results.length };
+}
+
+function patchSoulLinkerBundle(code) {
+  let out = code;
+  const results = [];
+
+  // 1. 額外素質點數（加進總素質點預算函式 dU）
+  results.push(
+    applyReplace(
+      out,
+      "額外素質點數支援",
+      /function ([a-zA-Z_$][\w$]*)\(t\)\{let e=([a-zA-Z_$][\w$]*);for\(let a=1;a<t;a\+\+\)e\+=Math\.floor\(a\/5\)\+3;return e\}/,
+      (_, fn, base) =>
+        `function ${fn}(t){let e=${base}+(globalThis.__RO_MOD?.getBonusStat?.()??0);for(let a=1;a<t;a++)e+=Math.floor(a/5)+3;return e}`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 2. 額外 Job 天賦點數（加進天賦總點數函式 t5）
+  results.push(
+    applyReplace(
+      out,
+      "額外 Job 天賦點數支援",
+      /function ([a-zA-Z_$][\w$]*)\(t,e,a=t\)\{return a===t\?e:([a-zA-Z_$][\w$]*)\(t\)\.includes\(a\)\?([a-zA-Z_$][\w$]*)\[([a-zA-Z_$][\w$]*)\(a\)\.rank\?\?1\]:0\}/,
+      (_, fn, Wd, XK, jobFn) =>
+        `function ${fn}(t,e,a=t){const __bt=globalThis.__RO_MOD?.getBonusTalent?.()??0;return a===t?e+__bt:${Wd}(t).includes(a)?${XK}[${jobFn}(a).rank??1]+__bt:0}`
+    )
+  );
+  out = results.at(-1).code;
+
+  return { code: out, okCount: results.filter((r) => r.ok).length, total: results.length };
+}
+
+export function applyLocalMod(destination, { root = process.cwd(), rerenderSw = true } = {}) {
+  const buildDir = join(destination, "build");
+  if (!existsSync(buildDir)) throw new Error(`Missing build directory in ${destination}`);
+
+  // 複製獨立面板檔 local-mod.js 到暫存發布目錄
+  const panelSource = fileURLToPath(new URL("./local-mod-panel.js", import.meta.url));
+  writeFileSync(join(destination, "local-mod.js"), readFileSync(panelSource, "utf8"), "utf8");
+
+  // 注入 index.html（在 main module 之前載入）
+  const htmlPath = join(destination, "index.html");
+  let html = readFileSync(htmlPath, "utf8");
+  if (!html.includes('src="./local-mod.js"')) {
+    const injected = html.replace(
+      /(<script\s+type="module"[^>]*src="\.\/build\/main-[^"]+\.js"[^>]*><\/script>)/,
+      `<script src="./local-mod.js"></script>\n    $1`
+    );
+    if (injected === html) {
+      console.warn("[local-mod] 警告：index.html 未找到 main module 標籤，改插在 </head> 前");
+      html = html.replace("</head>", `    <script src="./local-mod.js"></script>\n  </head>`);
+    } else {
+      html = injected;
+    }
+    writeFileSync(htmlPath, html, "utf8");
+  }
+
+  // 對 build/main-*.js 與 build/soul_linker-*.js 套用特徵補丁
+  const buildFiles = readdirSync(buildDir);
+  const mainFile = buildFiles.find((f) => /^main-.*\.js$/.test(f));
+  const soulFile = buildFiles.find((f) => /^soul_linker-.*\.js$/.test(f));
+
+  if (mainFile) {
+    const p = join(buildDir, mainFile);
+    const res = patchMainBundle(readFileSync(p, "utf8"));
+    writeFileSync(p, res.code, "utf8");
+    console.log(`[local-mod] ${mainFile} 完成 ${res.okCount}/${res.total} 項補丁`);
+  } else {
+    console.warn("[local-mod] 警告：找不到 build/main-*.js");
+  }
+
+  if (soulFile) {
+    const p = join(buildDir, soulFile);
+    const res = patchSoulLinkerBundle(readFileSync(p, "utf8"));
+    writeFileSync(p, res.code, "utf8");
+    console.log(`[local-mod] ${soulFile} 完成 ${res.okCount}/${res.total} 項補丁`);
+  } else {
+    console.warn("[local-mod] 警告：找不到 build/soul_linker-*.js");
+  }
+
+  // 重新渲染 sw.js 快取清單（先還原原始含 placeholder 的 sw.js）
+  if (rerenderSw) {
+    const srcSw = join(root, GAME_DIRECTORY, "sw.js");
+    if (existsSync(srcSw)) {
+      copyFileSync(srcSw, join(destination, "sw.js"));
+      writeFileSync(join(destination, "sw.js"), renderWorker(destination));
+      console.log("[local-mod] 已重新更新 sw.js 離線快取版本");
+    }
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    const destination = process.argv[2] ?? join(process.env.RUNNER_TEMP ?? ".", "pages");
+    applyLocalMod(destination);
+  } catch (error) {
+    console.error("[local-mod] 執行失敗：", error.message);
+    process.exitCode = 1;
+  }
+}
