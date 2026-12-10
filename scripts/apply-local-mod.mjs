@@ -210,6 +210,30 @@ function patchSoulLinkerBundle(code) {
   );
   out = results.at(-1).code;
 
+  // 3. 升級選卡品質控制（原版 / 保底紫卡 / 必出金卡）
+  results.push(
+    applyReplace(
+      out,
+      "升級選卡品質切換",
+      /function ([a-zA-Z_$][\w$]*)\(\)\{return ([a-zA-Z_$][\w$]*)\(\)\}(?=function [a-zA-Z_$][\w$]*\(t,e,a=\1\(\))/,
+      (_, fn, rollFn) =>
+        `function ${fn}(){const __q=globalThis.__RO_MOD?.get?.().cardRarityMode;return __q==="gold"?4:__q==="epic"?${rollFn}(3):${rollFn}()}`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 4. 寶箱必出金卡開關（rollSlot）
+  results.push(
+    applyReplace(
+      out,
+      "寶箱必出金卡",
+      /const ([a-zA-Z_$][\w$]*)=r\(l\),([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)\[\1\],([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)\(\);return\{slot:e,item:\1,quality:\4,/,
+      (_, d, c, xs, u, Jb) =>
+        `const ${d}=r(l),${c}=${xs}[${d}],${u}=globalThis.__RO_MOD?.get?.().chestGold?4:${Jb}();return{slot:e,item:${d},quality:${u},`
+    )
+  );
+  out = results.at(-1).code;
+
   return { code: out, okCount: results.filter((r) => r.ok).length, total: results.length };
 }
 

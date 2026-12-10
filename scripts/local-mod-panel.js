@@ -19,6 +19,8 @@
 
   const DEFAULT_CFG = {
     infReroll: false,
+    cardRarityMode: "normal",
+    chestGold: false,
     baseExpMult: 1,
     jobExpMult: 1,
     gearDropMult: 1,
@@ -38,8 +40,11 @@
     try {
       const raw = JSON.parse(localStorage.getItem(MOD_KEY) || "null");
       if (!raw || typeof raw !== "object") return { ...DEFAULT_CFG };
+      const mode = raw.cardRarityMode === "epic" || raw.cardRarityMode === "gold" ? raw.cardRarityMode : "normal";
       return {
         infReroll: !!raw.infReroll,
+        cardRarityMode: mode,
+        chestGold: !!raw.chestGold,
         baseExpMult: clampNum(raw.baseExpMult, 0.1, 1000, 1),
         jobExpMult: clampNum(raw.jobExpMult, 0.1, 1000, 1),
         gearDropMult: clampNum(raw.gearDropMult, 0.1, 1000, 1),
@@ -205,7 +210,7 @@
       "#ro-local-mod{position:fixed;top:24px;right:24px;z-index:2147483000;width:min(520px,calc(100vw - 32px));max-height:calc(100vh - 48px);display:flex;flex-direction:column;background:rgba(19,23,33,.96);color:#e6eaf2;border:1px solid rgba(148,163,184,.28);border-radius:10px;box-shadow:0 14px 36px rgba(0,0,0,.55);font:13px/1.45 'Microsoft JhengHei','Noto Sans TC',system-ui,sans-serif;user-select:text}",
       "#ro-local-mod[hidden]{display:none}",
       "#ro-local-mod *{box-sizing:border-box}",
-      "#ro-local-mod .rm-head{display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-bottom:1px solid rgba(148,163,184,.2);background:rgba(15,19,28,.9);border-radius:10px 10px 0 0}",
+      "#ro-local-mod .rm-head{display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-bottom:1px solid rgba(148,163,184,.2);background:rgba(15,19,28,.9);border-radius:10px 10px 0 0;cursor:move;user-select:none}",
       "#ro-local-mod .rm-title{font-weight:700;font-size:14px;color:#f8fafc;display:flex;align-items:center;gap:8px}",
       "#ro-local-mod .rm-kbd{font-size:11px;padding:1px 6px;border-radius:4px;background:rgba(148,163,184,.18);color:#cbd5e1}",
       "#ro-local-mod .rm-tabs{display:flex;gap:4px;padding:8px 12px 0;border-bottom:1px solid rgba(148,163,184,.2)}",
@@ -292,10 +297,24 @@
   }
 
   function renderLiveTab() {
+    const mode = cfg.cardRarityMode || "normal";
+    const rarityModes = [
+      ["normal", "原版"],
+      ["epic", "保底紫卡"],
+      ["gold", "必出金卡"],
+    ];
     return `
       <div class="rm-group">
-        <div class="rm-sec">戰鬥與選卡即時修改（立刻生效，不需重整）</div>
+        <div class="rm-sec">翻牌與卡片品質（即時生效，戰鬥中可隨時切換）</div>
         <label class="rm-chk"><input type="checkbox" data-cfg-chk="infReroll" ${cfg.infReroll ? "checked" : ""}>無限翻牌（升級選卡與寶箱翻牌顯示 ∞ 且不扣次數）</label>
+        <div class="rm-row">
+          <span>升級選卡品質</span>
+          <div class="rm-row" style="gap:4px">
+            ${rarityModes.map(([id, label]) => `<button type="button" class="rm-btn xs ${mode === id ? "" : "sub"}" data-rarity-mode="${id}">${label}</button>`).join("")}
+          </div>
+        </div>
+        <div class="rm-muted">提示：前期可先用「原版」或「保底紫卡」抽滿 +1 次數，再切「必出金卡」衝雙詞綴。</div>
+        <label class="rm-chk"><input type="checkbox" data-cfg-chk="chestGold" ${cfg.chestGold ? "checked" : ""}>寶箱必出金卡（開啟後局內寶箱全部出金卡品質）</label>
         <label class="rm-chk"><input type="checkbox" data-cfg-chk="unlockAllStages" ${cfg.unlockAllStages ? "checked" : ""}>無視關卡門檻（所有關卡無視戰力、Job 等級與前置限制）</label>
       </div>
       <div class="rm-group">
@@ -478,8 +497,8 @@
     else bodyHtml = renderTransferTab();
 
     panelEl.innerHTML = `
-      <div class="rm-head">
-        <div class="rm-title">RO 單機修改面板 <span class="rm-kbd">F9 開關</span></div>
+      <div class="rm-head" id="rm-drag-head" title="按住標題列可拖曳移動">
+        <div class="rm-title">RO 單機修改面板 <span class="rm-kbd">按住拖曳 · F9 / Esc 關閉</span></div>
         <button type="button" class="rm-btn xs sub" id="rm-close">關閉</button>
       </div>
       <div class="rm-tabs">
@@ -498,8 +517,37 @@
     renderPanel();
   }
 
+  let dragState = null;
+
+  function applyPanelPosition(left, top) {
+    if (!panelEl) return;
+    const rect = panelEl.getBoundingClientRect();
+    const maxLeft = Math.max(0, window.innerWidth - Math.min(rect.width || 320, 120));
+    const maxTop = Math.max(0, window.innerHeight - 48);
+    const clampedLeft = Math.max(-Math.max(0, (rect.width || 320) - 120), Math.min(maxLeft, left));
+    const clampedTop = Math.max(0, Math.min(maxTop, top));
+    panelEl.style.left = clampedLeft + "px";
+    panelEl.style.top = clampedTop + "px";
+    panelEl.style.right = "auto";
+  }
+
+  window.addEventListener("mousemove", (e) => {
+    if (!dragState || !panelEl) return;
+    applyPanelPosition(dragState.startLeft + (e.clientX - dragState.startX), dragState.startTop + (e.clientY - dragState.startY));
+  });
+
+  window.addEventListener("mouseup", () => {
+    dragState = null;
+  });
+
   function bindPanelEvents() {
     if (!panelEl) return;
+    panelEl.querySelector("#rm-drag-head")?.addEventListener("mousedown", (e) => {
+      if (e.button !== 0 || e.target.closest("button")) return;
+      e.preventDefault();
+      const rect = panelEl.getBoundingClientRect();
+      dragState = { startX: e.clientX, startY: e.clientY, startLeft: rect.left, startTop: rect.top };
+    });
     panelEl.querySelector("#rm-close")?.addEventListener("click", () => togglePanel(false));
     panelEl.querySelectorAll("[data-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -515,6 +563,12 @@
         setStatus("已即時更新設定。");
       });
     });
+    panelEl.querySelectorAll("[data-rarity-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        api.set({ cardRarityMode: btn.dataset.rarityMode });
+        setStatus("已即時切換升級選卡品質模式。");
+      });
+    });
     panelEl.querySelectorAll("[data-mult]").forEach((btn) => {
       btn.addEventListener("click", () => {
         api.set({ [btn.dataset.mult]: Number(btn.dataset.val) });
@@ -528,7 +582,7 @@
       });
     });
     panelEl.querySelector("#rm-reset-live")?.addEventListener("click", () => {
-      api.set({ infReroll: false, baseExpMult: 1, jobExpMult: 1, gearDropMult: 1, cardDropMult: 1, unlockAllStages: false });
+      api.set({ infReroll: false, cardRarityMode: "normal", chestGold: false, baseExpMult: 1, jobExpMult: 1, gearDropMult: 1, cardDropMult: 1, unlockAllStages: false });
       setStatus("已將即時金手指全部恢復為原版預設。");
     });
 
@@ -712,13 +766,15 @@
   }
 
   window.addEventListener("keydown", (e) => {
-    if (e.key === "F9") {
+    if (e.key === "F9" || e.code === "F9") {
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation();
       togglePanel();
-    } else if (e.key === "Escape" && panelEl && !panelEl.hidden) {
+    } else if ((e.key === "Escape" || e.code === "Escape") && panelEl && !panelEl.hidden) {
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation();
       togglePanel(false);
     }
   }, true);
