@@ -168,13 +168,13 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
-  // 6. 橋接遊戲內建卡片／關卡中文資料表給 F9 面板使用
+  // 6. 橋接遊戲內建卡片／關卡／裝備／技能／寶石中文資料表給 F9 面板使用
   results.push(
     applyReplace(
       out,
       "遊戲資料表橋接",
       /LV\(\)\.catch\(/,
-      `globalThis.__RO_MOD_BRIDGE={cards:Zt,cardName:jt,stages:We,stageName:Th,materials:Ut,monsters:Xe};LV().catch(`
+      `globalThis.__RO_MOD_BRIDGE={cards:Zt,cardName:jt,stages:We,stageName:Th,materials:Ut,monsters:Xe,items:Ae,itemName:to,skills:we,jewelFw:fw,jewelSlots:h_,jewelSkills:Gr,jewelParse:na,jewelName:Yn,jewelText:yi};LV().catch(`
     )
   );
   out = results.at(-1).code;
