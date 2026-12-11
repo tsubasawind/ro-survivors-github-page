@@ -351,6 +351,10 @@
     const spent = STAT_KEYS.reduce((sum, k) => sum + statCostTo(st[k] ?? 1), 0);
     const budget = levelBaseStatBudget(ch.level ?? 1) + Math.max(bonusStat, cfg.globalBonusStat);
     const freeStat = budget - spent;
+    const tower = (ch.endless && typeof ch.endless === "object") ? ch.endless : {};
+    const towerSpent = Math.max(0, Math.floor(Number(tower.spent) || 0));
+    const towerEarned = Math.max(towerSpent, Math.floor(Number(tower.earned) || 0));
+    const towerFree = towerEarned - towerSpent;
 
     return `
       <div class="rm-group">
@@ -369,6 +373,20 @@
           <label>額外 Job 天賦點數 <input type="number" id="rm-ch-btalent" min="0" max="9999" value="${bonusTalent}"></label>
         </div>
         <div class="rm-muted">目前剩餘素質點數估算：<b>${freeStat}</b>（若六維點高，套用時會自動補足額外素質點數，避免被遊戲重置）。</div>
+      </div>
+      <div class="rm-group">
+        <div class="rm-row">
+          <span class="rm-sec">無限之塔點數（Endless Tower）</span>
+          <div class="rm-row" style="gap:4px">
+            <button type="button" class="rm-btn xs sub" data-add-input="rm-ch-tower" data-add="100">+100</button>
+            <button type="button" class="rm-btn xs sub" data-add-input="rm-ch-tower" data-add="1000">+1千</button>
+            <button type="button" class="rm-btn xs sub" data-add-input="rm-ch-tower" data-add="10000">+1萬</button>
+          </div>
+        </div>
+        <div class="rm-row">
+          <label>可用塔點數 <input type="number" id="rm-ch-tower" min="0" max="99999999" value="${towerFree}" style="width:120px"></label>
+          <span class="rm-muted">已花費：${towerSpent}（修改時保留已購強化與層數紀錄）</span>
+        </div>
       </div>
       <div class="rm-group">
         <div class="rm-row">
@@ -651,6 +669,22 @@
       ch.stats = nextStats;
       ch._modBonusStat = nextBStat;
       ch._modBonusTalent = nextBTalent;
+      const towerInp = panelEl.querySelector("#rm-ch-tower");
+      if (towerInp) {
+        const oldEnd = (ch.endless && typeof ch.endless === "object") ? ch.endless : {};
+        const oldSpent = Math.max(0, Math.floor(Number(oldEnd.spent) || 0));
+        const oldEarned = Math.max(oldSpent, Math.floor(Number(oldEnd.earned) || 0));
+        const nextTowerFree = Math.floor(clampNum(towerInp.value, 0, 99999999, oldEarned - oldSpent));
+        ch.endless = {
+          ...oldEnd,
+          reached: Math.max(1, Math.floor(Number(oldEnd.reached) || 1)),
+          best: Math.max(0, Math.floor(Number(oldEnd.best) || 0)),
+          spent: oldSpent,
+          earned: oldSpent + nextTowerFree,
+          ups: { ...(oldEnd.ups && typeof oldEnd.ups === "object" ? oldEnd.ups : {}) },
+          skills: Array.isArray(oldEnd.skills) ? [...oldEnd.skills] : [],
+        };
+      }
       localStorage.setItem(CHARS_KEY, JSON.stringify(chars));
       setStatus("已儲存角色修改，重新整理中…");
       setTimeout(() => location.reload(), 400);
