@@ -37,6 +37,7 @@ export function validatePartyProfile(value) {
     result.look.promotion = look.promotion;
   }
   if (look.peco === true) result.look.peco = true;
+  if (look.advancedOutfit === true) result.look.advancedOutfit = true;
   if (look.pet !== undefined) {
     if (typeof look.pet !== "string" || !/^[a-z0-9_]{1,64}$/.test(look.pet)) return null;
     result.look.pet = look.pet;
@@ -50,13 +51,13 @@ export function validatePartyProfile(value) {
   return result;
 }
 
-// Original co-op stages plus Pyramid and Orc Village, whose monsters path
-// toward every party member. Other stages with custom solo mechanics have not
-// been verified with party sync.
-export const PARTY_STAGES = Object.freeze(["prontera","sewer","sunken","byalan","payon","payon_cave","prt_castle","geffen","goblin_camp","goblin_throne","louyang","pyramid","orc_village"]);
+// Original co-op stages plus Pyramid, Orc Village and Labyrinth Forest, whose
+// monsters path toward every party member. Other stages with custom solo
+// mechanics have not been verified with party sync.
+export const PARTY_STAGES = Object.freeze(["prontera","sewer","sunken","byalan","payon","payon_cave","prt_castle","geffen","goblin_camp","goblin_throne","louyang","pyramid","orc_village","labyrinth"]);
 const partyStages = new Set(PARTY_STAGES);
 // Tier-3 stages accept the optional challenge checks of the native difficulty dialog.
-const challengeStages = new Set(["geffen","goblin_camp","goblin_throne","pyramid","orc_village"]);
+const challengeStages = new Set(["geffen","goblin_camp","goblin_throne","pyramid","orc_village","labyrinth"]);
 const challengeKeys = ["bossUp","revenge","totem","caster"];
 // Native party difficulty ceilings (solo allows higher values).
 export const PARTY_DIFF_LIMITS = Object.freeze({count:3,damage:1.5,hp:2,speed:1.5,events:2});
@@ -85,9 +86,8 @@ export function validatePartyTrip(value) {
     diff.pick = value.diff.pick;
   }
   // The leader picks the battle speed for the whole party (same steps as solo).
-  // Tier-3 challenge stages always run at real time, like the solo dialog.
   if (value.diff.pace !== undefined && !PARTY_PACES.includes(value.diff.pace)) return null;
-  diff.pace = challengeStages.has(value.stage) ? 1 : value.diff.pace ?? 1;
+  diff.pace = value.diff.pace ?? 1;
   return {stage:value.stage,diff};
 }
 
@@ -104,6 +104,8 @@ function boundedJSON(value, depth = 0, budget = {left:40000}) {
 
 export function validateBattleData(value) {
   if (!record(value) || !kinds.has(value.k) || !boundedJSON(value)) return false;
+  if (["mobs","win","over"].includes(value.k) && value.balls !== undefined
+    && (!Array.isArray(value.balls) || value.balls.length > 32 || value.balls.some(ball => ![0,1,2].includes(ball)))) return false;
   const lists = keys => keys.every(key => Array.isArray(value[key]));
   const rows = (key,min,max=16) => Array.isArray(value[key]) && value[key].every(row => Array.isArray(row) && row.length>=min && row.length<=max);
   const numbers = key => Array.isArray(value[key]) && value[key].every(finite);
@@ -113,7 +115,9 @@ export function validateBattleData(value) {
       && (value.pn===undefined || rows("pn",7)) && (value.pg===undefined || numbers("pg")) && (value.e===undefined || numbers("e")&&value.e.length===7);
     case "hits": return lists(["h"]) && value.h.every(row => Array.isArray(row) && row.length === 2 && row.every(finite))
       && (value.c===undefined || rows("c",7)) && (value.x===undefined || numbers("x")) && (value.z===undefined || rows("z",3));
-    case "me": return ["x","y","f","hp","mhp"].every(key => finite(value[key])) && Math.abs(value.x)<=1000000 && Math.abs(value.y)<=1000000;
+    case "me": return ["x","y","f","hp","mhp"].every(key => finite(value[key])) && Math.abs(value.x)<=1000000 && Math.abs(value.y)<=1000000
+      // A Mirror Image clone standing in for the sender.
+      && (value.dc === undefined || numbers("dc") && value.dc.length === 2 && value.dc.every(n => Math.abs(n) <= 1000000));
     case "acts": return rows("a",3,3);
     case "skills": return lists(["s"]);
     case "help": return finite(value.x) && finite(value.y) && record(value.h) && typeof value.h.src === "string";

@@ -109,6 +109,7 @@ export function validateLook(value, jobs, equipment) {
   }
   if (value.promotion) result.promotion = value.promotion;
   if (value.peco === true) result.peco = true;
+  if (value.advancedOutfit === true) result.advancedOutfit = true;
   if (typeof value.pet === "string" && equipment?.pets?.has(value.pet)) result.pet = value.pet;
   result.equip = {};
   const items = equipment?.items ?? equipment;
@@ -177,5 +178,5 @@ export function parsePeer(value, id, area, jobs, equipment) {
   const lookSeq = value.lookSeq ?? 0;
   if (!Number.isSafeInteger(lookSeq) || lookSeq < 0) return null;
   const quick = validQuickSeek(value.quick);
-  return { id, name, look, lookSeq, motion, partyInvites: value.partyInvites === 1, ...(validWhisperKey(value.whisperKey) ? { whisperKey: value.whisperKey } : {}), ...(quick && value.partyInvites === 1 ? { quick } : {}) };
+  return { id, name, look, lookSeq, motion, partyInvites: value.partyInvites === 1, inspect: value.inspect === 1 && validWhisperKey(value.whisperKey), ...(validWhisperKey(value.whisperKey) ? { whisperKey: value.whisperKey } : {}), ...(quick && value.partyInvites === 1 ? { quick } : {}) };
 }
