@@ -84,11 +84,13 @@
   };
   const CHEST_SLOT_META = [
     { id: "potion",   label: "藥水 (Potion)" },
+    { id: "deity",    label: "神器 (Artefacto)" },
     { id: "elixir",   label: "秘藥 (Elixir)" },
     { id: "blessing", label: "祝福 (Blessing)" },
     { id: "dish",     label: "料理 (Dish)" },
-    { id: "deity",    label: "神器 (Artefacto)" },
   ];
+  const CHEST_SLOT_BY_ID = Object.fromEntries(CHEST_SLOT_META.map((m) => [m.id, m]));
+  const DEFAULT_CHEST_ORDER = CHEST_SLOT_META.map((m) => m.id);
   const ARTIFACT_LABELS = {
     g_war:         "戰爭神器 · 傷害 / 暴擊率",
     g_executioner: "處決者神器 · 暴擊率 / 暴擊傷害",
@@ -362,6 +364,15 @@
         }
       }
     }
+    const chestOrder = [];
+    if (Array.isArray(raw.chestOrder)) {
+      for (const sid of raw.chestOrder) {
+        if (CHEST_SLOT_BY_ID[sid] && !chestOrder.includes(sid)) chestOrder.push(sid);
+      }
+    }
+    for (const sid of DEFAULT_CHEST_ORDER) {
+      if (!chestOrder.includes(sid)) chestOrder.push(sid);
+    }
     return {
       enabled: !!raw.enabled,
       chestEnabled: !!raw.chestEnabled,
@@ -370,6 +381,7 @@
       autoSwitchGold: raw.autoSwitchGold !== false,
       skills,
       chests,
+      chestOrder,
       _catalog: catalog,
     };
   }
@@ -383,6 +395,7 @@
       autoSwitchGold: !!plan.autoSwitchGold,
       skills: (plan.skills || []).map((s) => ({ id: s.id, enabled: !!s.enabled, aspects: Array.isArray(s.aspects) ? [...s.aspects] : [] })),
       chests: plan.chests || defaultChestPlan(),
+      chestOrder: Array.isArray(plan.chestOrder) && plan.chestOrder.length ? [...plan.chestOrder] : [...DEFAULT_CHEST_ORDER],
     };
   }
 
@@ -617,6 +630,10 @@
     if (rule.item === "__ban__") return -5000;
     if (cur && rule.max > 0 && Array.isArray(cur.vals) && cur.vals.length >= rule.max) return -4000;
 
+    const order = Array.isArray(plan.chestOrder) && plan.chestOrder.length ? plan.chestOrder : DEFAULT_CHEST_ORDER;
+    const oIdx = order.indexOf(card.slot);
+    const slotBonus = (oIdx >= 0 ? (order.length - oIdx) : 0) * 1000;
+
     let wantItem = rule.item;
     if (card.slot === "deity" && wantItem === "__auto__") {
       wantItem = resolveAutoDeityTarget(q, plan);
@@ -625,32 +642,41 @@
     const isReplace = !!(cur && cur.item !== card.item);
     if (wantItem) {
       if (card.item === wantItem) {
-        // 精準命中目標（即使要替換身上非目標裝也優先）
-        return 10000 + (card.quality || 0) * 50 - (cur ? (cur.vals ? cur.vals.length : 0) : 0);
+        // 先收齊各目標類別的第 1 張（30000 層），全收齊後再依順序疊滿上限（10000 層）
+        const notOwnedYet = !cur || cur.item !== wantItem;
+        const tier = notOwnedYet ? 30000 : 10000;
+        return tier + slotBonus + (card.quality || 0) * 50 - (cur && cur.vals ? cur.vals.length : 0);
       }
       // 不是目標物品：絕不覆蓋已經裝備的目標物品
       if (cur && cur.item === wantItem) return -6000;
       return isReplace ? -3000 : -1000 + (card.quality || 0) * 10;
     }
 
-    // 設為「任意」：優先不覆蓋且未達上限的卡
-    return isReplace ? -2000 : 500 + (card.quality || 0) * 50;
+    // 設為「任意」：未拿過該部位先收集（20000 層），已有則依優先順序疊加（1000 層），絕不亂覆蓋
+    if (isReplace) return -2000;
+    return (!cur ? 20000 : 1000) + slotBonus + (card.quality || 0) * 50;
   }
 
-  function hasAnyUnfilledChestGoal(q, plan) {
-    if (!q || !plan || !plan.chests) return false;
-    for (const m of CHEST_SLOT_META) {
-      const rule = plan.chests[m.id];
+  function getChestGoalState(q, plan) {
+    if (!q || !plan || !plan.chests) return { hasUncollected: false, hasUnfilled: false };
+    let hasUncollected = false;
+    let hasUnfilled = false;
+    const order = Array.isArray(plan.chestOrder) && plan.chestOrder.length ? plan.chestOrder : DEFAULT_CHEST_ORDER;
+    for (const sid of order) {
+      const rule = plan.chests[sid];
       if (!rule || rule.item === "__ban__") continue;
-      if (m.id === "deity" && rule.item === "__auto__" && !q.endless) continue;
-      const cur = q.runItems && q.runItems.slots ? q.runItems.slots.get(m.id) : null;
-      if (!cur) return true;
+      if (sid === "deity" && rule.item === "__auto__" && !q.endless) continue;
+      const cur = q.runItems && q.runItems.slots ? q.runItems.slots.get(sid) : null;
       let wantItem = rule.item;
-      if (m.id === "deity" && wantItem === "__auto__") wantItem = resolveAutoDeityTarget(q, plan);
-      if (wantItem && cur.item !== wantItem) return true;
-      if (rule.max === 0 || (Array.isArray(cur.vals) && cur.vals.length < rule.max)) return true;
+      if (sid === "deity" && wantItem === "__auto__") wantItem = resolveAutoDeityTarget(q, plan);
+      if (!cur || (wantItem && cur.item !== wantItem)) {
+        hasUncollected = true;
+        hasUnfilled = true;
+      } else if (rule.max === 0 || (Array.isArray(cur.vals) && cur.vals.length < rule.max)) {
+        hasUnfilled = true;
+      }
     }
-    return false;
+    return { hasUncollected, hasUnfilled };
   }
 
   function handleChest(q, initialHand, onDone) {
@@ -676,18 +702,21 @@
         return { best, bestScore };
       };
       let { best, bestScore } = pickBestChest(hand);
+      const goalState = getChestGoalState(q, plan);
       const canReroll = !!(plan.autoReroll && cfg.infReroll && typeof q.rerollChest === "function");
-      if (canReroll && bestScore < 500 && hasAnyUnfilledChestGoal(q, plan)) {
+      if (canReroll && goalState.hasUnfilled) {
         for (let tries = 0; tries < 15; tries++) {
+          const wantCollect = goalState.hasUncollected && bestScore < 20000 && tries < 10;
+          const wantAnyGoal = bestScore < 1000;
+          if (!wantCollect && !wantAnyGoal) break;
           const next = q.rerollChest(hand);
           if (!Array.isArray(next) || !next.length) break;
           hand = next;
           ({ best, bestScore } = pickBestChest(hand));
-          if (bestScore >= 500) break;
         }
       }
-      // 若命中理想目標（>=500）直接選；否則 5 類全達上限或無命中，依原版自動邏輯隨機挑一張不覆蓋裝備的卡
-      if (best && bestScore >= 500) {
+      // 若命中理想目標（>=1000）直接選；否則 5 類全達上限或無命中，依原版自動邏輯隨機挑一張不覆蓋裝備的卡
+      if (best && bestScore >= 1000) {
         q.chooseChest(best);
       } else {
         const safe = hand.filter((u) => {
@@ -1607,19 +1636,26 @@
       </div>
 
       <div class="rm-group">
-        <div class="rm-sec">寶箱 5 種類自動選擇與上限放逐</div>
-        <div class="rm-muted">設定每類要拿的寶箱卡與數量上限（拿滿幾張，填 0 代表不限）。拿滿後自動放逐該物品不再浪費寶箱格；5 類全達上限後自動切回原版隨機選取。</div>
+        <div class="rm-sec">寶箱 5 種類優先順序、目標與上限放逐</div>
+        <div class="rm-muted">順序越上方越優先：會先依序收齊各類別第 1 張目標卡（不卡單一升級），收齊後再依序疊滿上限並自動放逐（上限填 0＝不限）；5 類全達上限後切回原版自動隨機選取。</div>
         <div style="display:flex;flex-direction:column;gap:6px">
-          ${CHEST_SLOT_META.map((slot) => {
+          ${(plan.chestOrder || DEFAULT_CHEST_ORDER).map((slotId, cIdx, arr) => {
+            const slot = CHEST_SLOT_BY_ID[slotId];
+            if (!slot) return "";
             const rule = plan.chests[slot.id] || { item: "", max: 0 };
             const opts = getChestOptionsBySlot(slot.id, ch, plan);
             return `<div class="rm-item" style="flex-wrap:wrap;gap:6px">
-              <span style="min-width:130px;font-weight:600">${esc(slot.label)}</span>
-              <select data-auto-chest-item="${slot.id}" style="flex:1;min-width:170px">
+              <div class="rm-row" style="gap:3px">
+                <span class="rm-muted" style="min-width:18px">#${cIdx + 1}</span>
+                <button type="button" class="rm-btn xs sub" data-auto-chest-move="${slot.id}" data-dir="-1" ${cIdx === 0 ? "disabled style='opacity:.4'" : ""}>▲</button>
+                <button type="button" class="rm-btn xs sub" data-auto-chest-move="${slot.id}" data-dir="1" ${cIdx === arr.length - 1 ? "disabled style='opacity:.4'" : ""}>▼</button>
+              </div>
+              <span style="min-width:105px;font-weight:600">${esc(slot.label)}</span>
+              <select data-auto-chest-item="${slot.id}" style="flex:1;min-width:155px">
                 ${opts.map((o) => `<option value="${esc(o.id)}" ${rule.item === o.id ? "selected" : ""}>${esc(o.label)}</option>`).join("")}
               </select>
               <label class="rm-row" style="gap:4px;font-size:12px">上限
-                <input type="number" min="0" max="99" data-auto-chest-max="${slot.id}" value="${rule.max}" style="width:58px" title="拿滿幾張後自動放逐（0 = 不限）">
+                <input type="number" min="0" max="99" data-auto-chest-max="${slot.id}" value="${rule.max}" style="width:54px" title="拿滿幾張後自動放逐（0 = 不限）">
               </label>
             </div>`;
           }).join("")}
@@ -1820,6 +1856,22 @@
           sk.aspects = ASPECT_DEFAULT_ORDER.filter((a) => legal.includes(a));
           for (const a of legal) if (!sk.aspects.includes(a)) sk.aspects.push(a);
         }, "已重設此技能詞條為推薦優先序。");
+      });
+    });
+    panelEl.querySelectorAll("[data-auto-chest-move]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sid = btn.dataset.autoChestMove;
+        const dir = Number(btn.dataset.dir);
+        mutateAutoPlan((plan) => {
+          const arr = Array.isArray(plan.chestOrder) && plan.chestOrder.length ? [...plan.chestOrder] : [...DEFAULT_CHEST_ORDER];
+          const idx = arr.indexOf(sid);
+          const swap = idx + dir;
+          if (idx < 0 || swap < 0 || swap >= arr.length) return;
+          const tmp = arr[idx];
+          arr[idx] = arr[swap];
+          arr[swap] = tmp;
+          plan.chestOrder = arr;
+        });
       });
     });
     panelEl.querySelectorAll("[data-auto-chest-item]").forEach((sel) => {
