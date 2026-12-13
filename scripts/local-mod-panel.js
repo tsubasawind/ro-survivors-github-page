@@ -259,11 +259,24 @@
     return [...ordered];
   }
 
+  function getEffectiveCharJob(ch) {
+    if (!ch) return "";
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    if (ch.promotion && ch.promotion !== ch.job && bridge && typeof bridge.jobChain === "function") {
+      try {
+        const chain = bridge.jobChain(ch.promotion);
+        if (Array.isArray(chain) && chain.includes(ch.job) && chain.length >= 2) return ch.promotion;
+      } catch {}
+    }
+    return ch.job || "";
+  }
+
   function buildCharSkillCatalog(ch) {
     const bridge = globalThis.__RO_MOD_BRIDGE;
     if (!ch || !bridge || !bridge.skills) return { items: [], maxActive: 4, wtype: "" };
+    const effJob = getEffectiveCharJob(ch);
     const acc = readJson(ACCOUNT_KEY, { inventory: [] });
-    const charWithInv = { ...ch, inventory: Array.isArray(ch.inventory) ? ch.inventory : (Array.isArray(acc.inventory) ? acc.inventory : []) };
+    const charWithInv = { ...ch, job: effJob, inventory: Array.isArray(ch.inventory) ? ch.inventory : (Array.isArray(acc.inventory) ? acc.inventory : []) };
     let ld = null;
     try {
       if (typeof bridge.loadout === "function") ld = bridge.loadout(charWithInv);
@@ -272,7 +285,7 @@
     const hasShield = !!(ld && ld.shield);
     let learned = ld && Array.isArray(ld.learned) ? ld.learned : [];
     if (!learned.length && ch.talents && bridge.talents) {
-      const jobs = typeof bridge.jobChain === "function" ? bridge.jobChain(ch.job) : [ch.job];
+      const jobs = typeof bridge.jobChain === "function" ? bridge.jobChain(effJob) : [effJob];
       learned = [];
       for (const [tid, lv] of Object.entries(ch.talents)) {
         const tdef = bridge.talents[tid];
@@ -306,12 +319,12 @@
     }
     if (typeof bridge.classSkills === "function") {
       try {
-        for (const entry of bridge.classSkills(ch.job, learned)) {
+        for (const entry of bridge.classSkills(effJob, learned)) {
           if (entry && entry.id) pushSkill(entry.id, false);
         }
       } catch {}
     }
-    const jobRank = typeof bridge.jobChain === "function" ? bridge.jobChain(ch.job).length : 1;
+    const jobRank = typeof bridge.jobChain === "function" ? bridge.jobChain(effJob).length : 1;
     return { items, maxActive: jobRank >= 2 ? 5 : 4, wtype };
   }
 
@@ -1229,7 +1242,7 @@
         <div class="rm-row">
           <span class="rm-sec">選擇角色</span>
           <select id="rm-gear-char-select" style="flex:1;max-width:340px">
-            ${chars.map((c) => `<option value="${esc(c.id)}" ${c.id === ch.id ? "selected" : ""}>${esc(c.name)} · ${esc(c.job)} (Lv.${c.level ?? 1})</option>`).join("")}
+            ${chars.map((c) => `<option value="${esc(c.id)}" ${c.id === ch.id ? "selected" : ""}>${esc(c.name)} · ${esc(getEffectiveCharJob(c))} (Lv.${c.level ?? 1})</option>`).join("")}
           </select>
         </div>
         <div class="rm-slots">
@@ -1565,7 +1578,7 @@
         <div class="rm-row">
           <span class="rm-sec">設定對象角色（各角色獨立儲存）</span>
           <select id="rm-auto-char" style="flex:1;max-width:300px">
-            ${chars.map((c) => `<option value="${esc(c.id)}" ${c.id === ch.id ? "selected" : ""}>${esc(c.name)} · ${esc(c.job)} (Lv.${c.level ?? 1})</option>`).join("")}
+            ${chars.map((c) => `<option value="${esc(c.id)}" ${c.id === ch.id ? "selected" : ""}>${esc(c.name)} · ${esc(getEffectiveCharJob(c))} (Lv.${c.level ?? 1})</option>`).join("")}
           </select>
         </div>
         <label class="rm-chk"><input type="checkbox" data-auto-chk="enabled" ${plan.enabled ? "checked" : ""}>啟用戰鬥自動選技能卡（進場不彈窗，自動照下方順序選取）</label>
