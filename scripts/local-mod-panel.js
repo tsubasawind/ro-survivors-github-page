@@ -87,8 +87,23 @@
     { id: "elixir",   label: "秘藥 (Elixir)" },
     { id: "blessing", label: "祝福 (Blessing)" },
     { id: "dish",     label: "料理 (Dish)" },
-    { id: "deity",    label: "神器／神格 (無限之塔)" },
+    { id: "deity",    label: "神器 (Artefacto)" },
   ];
+  const ARTIFACT_LABELS = {
+    g_war:         "戰爭神器 · 傷害 / 暴擊率",
+    g_executioner: "處決者神器 · 暴擊率 / 暴擊傷害",
+    g_binding:     "束縛神器 · 範圍 / 傷害",
+    g_might:       "力量神器 · STR / 雙重詠唱",
+    g_thought:     "思想神器 · INT / 詠唱急速",
+    g_memory:      "記憶神器 · DEX / 穿透機率",
+    g_torment:     "折磨神器 · 持續傷害 / 傷害",
+    g_bulwark:     "壁壘神器 · 護甲 / 最大 HP",
+    g_life:        "生命神器 · 回血 / 最大 HP",
+    g_wind:        "疾風神器 · 跑速 / 迴避",
+    g_trickery:    "詭計神器 · 迴避 / 閃避增傷",
+    g_avarice:     "貪婪神器 · 金幣 / 發現率",
+    g_wisdom:      "智慧神器 · 經驗值 / 發現率",
+  };
 
   const DEFAULT_CFG = {
     infReroll: false,
@@ -206,7 +221,7 @@
       elixir:   { item: "", max: 0 },
       blessing: { item: "", max: 0 },
       dish:     { item: "", max: 0 },
-      deity:    { item: "__auto__", max: 0 },
+      deity:    { item: "", max: 0 },
     };
   }
 
@@ -625,9 +640,9 @@
   function hasAnyUnfilledChestGoal(q, plan) {
     if (!q || !plan || !plan.chests) return false;
     for (const m of CHEST_SLOT_META) {
-      if (m.id === "deity" && !q.endless) continue;
       const rule = plan.chests[m.id];
       if (!rule || rule.item === "__ban__") continue;
+      if (m.id === "deity" && rule.item === "__auto__" && !q.endless) continue;
       const cur = q.runItems && q.runItems.slots ? q.runItems.slots.get(m.id) : null;
       if (!cur) return true;
       let wantItem = rule.item;
@@ -1465,26 +1480,36 @@
 
   function getChestOptionsBySlot(slotId, ch, plan) {
     const bridge = globalThis.__RO_MOD_BRIDGE;
-    if (slotId === "deity") {
-      const cat = plan && plan._catalog ? plan._catalog.items : [];
-      const opts = [
-        { id: "__auto__", label: "自動跟隨最優先已學技能" },
-        { id: "", label: "任意（不指定）" },
-        { id: "__ban__", label: "不拿（跳過此類）" },
-      ];
-      for (const s of cat) {
-        if (!s.isPassive && !s.isBasic) opts.push({ id: s.id, label: `${s.name} 神格` });
-      }
-      return opts;
-    }
     const opts = [
       { id: "", label: "任意（不指定）" },
       { id: "__ban__", label: "不拿（跳過此類）" },
     ];
     const items = bridge && bridge.chestItems ? Object.values(bridge.chestItems) : [];
+    const seen = new Set();
+    if (slotId === "deity") {
+      // 優先照常見輸出／功能順序展示 13 種神器（同時支援遊戲未來新增神器）
+      for (const [aid, alabel] of Object.entries(ARTIFACT_LABELS)) {
+        seen.add(aid);
+        opts.push({ id: aid, label: alabel });
+      }
+      for (const it of items) {
+        if (!it || it.slot !== "deity" || seen.has(it.id)) continue;
+        seen.add(it.id);
+        opts.push({ id: it.id, label: it.name || it.id });
+      }
+      opts.push({ id: "__auto__", label: "無限之塔：自動跟隨最優先已學技能神格" });
+      return opts;
+    }
     for (const it of items) {
-      if (!it || it.slot !== slotId) continue;
-      opts.push({ id: it.id, label: it.name || it.id });
+      if (!it || it.slot !== slotId || seen.has(it.id)) continue;
+      seen.add(it.id);
+      let desc = "";
+      try {
+        if (typeof it.text === "function" && Array.isArray(it.range)) {
+          desc = String(it.text(it.range[1]) || "").trim();
+        }
+      } catch {}
+      opts.push({ id: it.id, label: desc ? `${it.name || it.id} · ${desc}` : (it.name || it.id) });
     }
     return opts;
   }
