@@ -1134,6 +1134,8 @@
     let editorHtml = `<div class="rm-group"><div class="rm-muted">此角色目前身上沒有可編輯的裝備，請先穿戴裝備後再開啟。</div></div>`;
     if (draft) {
       const qMeta = QUALITIES[draft.quality] || QUALITIES[0];
+      const bridgeTiers = globalThis.__RO_MOD_BRIDGE && Array.isArray(globalThis.__RO_MOD_BRIDGE.tiers) ? globalThis.__RO_MOD_BRIDGE.tiers : null;
+      const gameMaxTier = bridgeTiers && bridgeTiers.length ? Math.max(...bridgeTiers.map((x) => Number(x && x.tier) || 1)) : 4;
       const jewelSockets = draft.tier >= 3 ? (draft.quality >= 5 ? 2 : 1) : 0;
       const topJewels = getAllTopJewels();
       const jq = gearJewelSearch.trim().toLowerCase();
@@ -1149,7 +1151,7 @@
         <div class="rm-group">
           <div class="rm-row">
             <span class="rm-sec" style="color:${qMeta.color}">${esc(slotMeta.label)}：${esc(getGearName(draft))}</span>
-            <button type="button" class="rm-btn xs" id="rm-gear-max-relic">一鍵升 T3 聖物 +10</button>
+            <button type="button" class="rm-btn xs" id="rm-gear-max-relic">一鍵升 T4 聖物 +10</button>
           </div>
           <div class="rm-row">
             <label>品質
@@ -1159,12 +1161,13 @@
             </label>
             <label>Tier
               <select id="rm-gear-tier">
-                ${[1, 2, 3].map((t) => `<option value="${t}" ${draft.tier === t ? "selected" : ""}>T${t}</option>`).join("")}
+                ${[1, 2, 3, 4].map((t) => `<option value="${t}" ${draft.tier === t ? "selected" : ""}>T${t}</option>`).join("")}
               </select>
             </label>
             <label>精煉 <input type="number" id="rm-gear-refine" min="0" max="10" value="${draft.refine}" style="width:62px"></label>
             <label>卡洞數 <input type="number" id="rm-gear-slots" min="0" max="8" value="${draft.cardCount}" style="width:62px"></label>
           </div>
+          ${draft.tier >= 4 && gameMaxTier < 4 ? `<div class="rm-muted" style="color:#fbbf24">注意：目前線上版本最高僅到 T${gameMaxTier}，請先到 GitHub 同步上游（Sync fork）更新至含 T4 版本，否則 T4 存檔載入時會被遊戲重置。</div>` : ""}
           <div class="rm-muted">目前插卡：${draft.cards.filter(Boolean).length}/${draft.cardCount} 洞（縮減洞數時已插卡片會自動退回帳號卡片庫存，不會遺失）。</div>
         </div>
 
@@ -1209,7 +1212,7 @@
             <label class="rm-chk" style="font-weight:400;font-size:11px"><input type="checkbox" id="rm-gj-all" ${gearJewelAllColors ? "checked" : ""}>顯示全部顏色</label>
           </div>
           ${jewelSockets === 0
-            ? `<div class="rm-muted">需要 Tier 3 裝備才會開放寶石孔（T3 一般裝 1 孔、T3 聖物 2 孔）。把上方改成 T3 聖物即可直接鑲嵌 2 顆頂級寶石。</div>`
+            ? `<div class="rm-muted">需要 Tier 3 以上（T3 / T4）裝備才會開放寶石孔（一般裝 1 孔、聖物 2 孔）。把上方改成 T3 或 T4 聖物即可直接鑲嵌 2 顆頂級寶石。</div>`
             : `<div class="rm-row">
                 <input type="text" id="rm-gj-search" placeholder="篩選頂級寶石（例：DEX / 二連矢 / 暴擊）..." value="${esc(gearJewelSearch)}" style="flex:1">
               </div>
@@ -2100,10 +2103,10 @@
     panelEl.querySelector("#rm-gear-max-relic")?.addEventListener("click", () => {
       if (!gearDraft) return;
       gearDraft.quality = 5;
-      gearDraft.tier = 3;
+      gearDraft.tier = 4;
       gearDraft.refine = 10;
       gearDraft.cardCount = Math.max(gearDraft.cardCount, 4);
-      setStatus("已套用暫存：T3 聖物 +10（至少 4 洞），記得按下方「套用這件裝備修改並重整」。");
+      setStatus("已套用暫存：T4 聖物 +10（至少 4 洞），記得按下方「套用這件裝備修改並重整」。");
     });
     panelEl.querySelector("#rm-gear-quality")?.addEventListener("change", (e) => {
       if (!gearDraft) return;
@@ -2112,7 +2115,7 @@
     });
     panelEl.querySelector("#rm-gear-tier")?.addEventListener("change", (e) => {
       if (!gearDraft) return;
-      gearDraft.tier = Math.floor(clampNum(e.target.value, 1, 3, gearDraft.tier));
+      gearDraft.tier = Math.floor(clampNum(e.target.value, 1, 4, gearDraft.tier));
       renderPanel();
     });
     panelEl.querySelector("#rm-gear-refine")?.addEventListener("change", (e) => {

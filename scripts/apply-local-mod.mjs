@@ -174,7 +174,7 @@ function patchMainBundle(code) {
       out,
       "遊戲資料表橋接",
       /LV\(\)\.catch\(/,
-      `globalThis.__RO_MOD_BRIDGE={cards:Zt,cardName:jt,stages:We,stageName:Th,materials:Ut,monsters:Xe,items:Ae,itemName:to,skills:we,jewelFw:fw,jewelSlots:h_,jewelSkills:Gr,jewelParse:na,jewelName:Yn,jewelText:yi,loadout:yg,classSkills:VE,basicForWtype:bj,isBasic:bn,chestItems:Rs,chestSlots:Hi,skillTypes:Gu,talents:It,jobChain:ao};LV().catch(`
+      `globalThis.__RO_MOD_BRIDGE={cards:Zt,cardName:jt,stages:We,stageName:Th,materials:Ut,monsters:Xe,items:Ae,itemName:to,skills:we,jewelFw:fw,jewelSlots:h_,jewelSkills:Gr,jewelParse:na,jewelName:Yn,jewelText:yi,loadout:yg,classSkills:VE,basicForWtype:bj,isBasic:bn,chestItems:Rs,chestSlots:Hi,skillTypes:Gu,talents:It,jobChain:ao,tiers:dk};LV().catch(`
     )
   );
   out = results.at(-1).code;
@@ -196,7 +196,7 @@ function patchMainBundle(code) {
     applyReplace(
       out,
       "自動選卡：rollChoices 同步對局上下文",
-      /rollChoices\(\)\{const ([a-zA-Z_$][\w$]*)=this\.upgradeChoices\(\),/,
+      /rollChoices\(\)\{\s*const ([a-zA-Z_$][\w$]*)=this\.upgradeChoices\(\),/,
       (_, e) => `rollChoices(){globalThis.__RO_MOD?.syncGame?.(this);const ${e}=this.upgradeChoices(),`
     )
   );
