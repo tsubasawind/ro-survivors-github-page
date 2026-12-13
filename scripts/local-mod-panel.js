@@ -872,6 +872,7 @@
   let newAffixStat = "dmg";
   let newAffixSkill = "";
   let newAffixVal = 15;
+  let gearSkillAllJobs = false;
   let gearJewelSearch = "";
   let gearJewelAllColors = false;
   let cardSearch = "";
@@ -995,6 +996,39 @@
       list.push({ id, name: def.name || id });
     }
     return list.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  function getSkillListForChar(ch, showAll) {
+    const all = getSkillList();
+    if (showAll || !ch) return all;
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    if (!bridge || !bridge.skills) return all;
+    const effJob = getEffectiveCharJob(ch);
+    const jobs = typeof bridge.jobChain === "function" ? bridge.jobChain(effJob) : [effJob];
+    const allowedIds = [];
+    const seen = new Set();
+    const pushIfValid = (id) => {
+      if (!id || seen.has(id) || id.startsWith("atk_")) return;
+      const def = bridge.skills[id];
+      if (!def || def.kind !== "weapon") return;
+      seen.add(id);
+      allowedIds.push({ id, name: def.name || id });
+    };
+    if (typeof bridge.classSkills === "function") {
+      try {
+        for (const entry of bridge.classSkills(effJob, [])) {
+          if (entry && entry.id) pushIfValid(entry.id);
+        }
+      } catch {}
+    }
+    if (bridge.talents) {
+      for (const jobId of jobs) {
+        for (const tdef of Object.values(bridge.talents)) {
+          if (tdef && tdef.job === jobId && tdef.learn) pushIfValid(tdef.learn);
+        }
+      }
+    }
+    return allowedIds.length ? allowedIds : all;
   }
 
   function formatJewelLabel(key) {
@@ -1128,8 +1162,11 @@
     const slotMeta = EQUIP_SLOTS.find((s) => s.id === selectedEquipSlot) || EQUIP_SLOTS[0];
     const currentItem = eq[selectedEquipSlot] ? byUid.get(eq[selectedEquipSlot]) : null;
     const draft = ensureGearDraft(currentItem);
-    const skills = getSkillList();
-    if (!newAffixSkill && skills.length) newAffixSkill = skills[0].id;
+    const allSkills = getSkillList();
+    const skills = getSkillListForChar(ch, gearSkillAllJobs);
+    if (!newAffixSkill || !skills.some((s) => s.id === newAffixSkill)) {
+      newAffixSkill = skills.length ? skills[0].id : "";
+    }
 
     let editorHtml = `<div class="rm-group"><div class="rm-muted">此角色目前身上沒有可編輯的裝備，請先穿戴裝備後再開啟。</div></div>`;
     if (draft) {
@@ -1145,7 +1182,7 @@
         return j.key.toLowerCase().includes(jq) || j.name.toLowerCase().includes(jq) || j.eff.toLowerCase().includes(jq);
       });
       const addMeta = AFFIX_BY_STAT[newAffixStat] || AFFIX_META[0];
-      const skillNameMap = Object.fromEntries(skills.map((s) => [s.id, s.name]));
+      const skillNameMap = Object.fromEntries(allSkills.map((s) => [s.id, s.name]));
 
       editorHtml = `
         <div class="rm-group">
@@ -1204,6 +1241,10 @@
             <span class="rm-muted">${addMeta.pct ? "%" : "點"}</span>
             <button type="button" class="rm-btn xs" id="rm-affix-add">＋新增</button>
           </div>
+          ${newAffixStat === "skill" ? `<div class="rm-row">
+            <span class="rm-muted">${gearSkillAllJobs ? `目前顯示全職業技能（共 ${skills.length} 項）` : `已依角色職業（${esc(getEffectiveCharJob(ch))}）篩選（共 ${skills.length} 項）`}</span>
+            <label class="rm-chk" style="font-weight:400;font-size:11px"><input type="checkbox" id="rm-gs-all" ${gearSkillAllJobs ? "checked" : ""}>顯示全職業技能</label>
+          </div>` : ""}
         </div>
 
         <div class="rm-group">
@@ -2159,6 +2200,10 @@
     });
     panelEl.querySelector("#rm-new-affix-skill")?.addEventListener("change", (e) => {
       newAffixSkill = e.target.value;
+    });
+    panelEl.querySelector("#rm-gs-all")?.addEventListener("change", (e) => {
+      gearSkillAllJobs = e.target.checked;
+      renderPanel();
     });
     panelEl.querySelector("#rm-new-affix-val")?.addEventListener("change", (e) => {
       const n = Number(e.target.value);
