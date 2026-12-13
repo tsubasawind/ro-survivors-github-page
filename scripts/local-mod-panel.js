@@ -1,5 +1,6 @@
 (() => {
   const MOD_KEY = "ro-survivors.local-mod.cfg.v1";
+  const AUTO_KEY = "ro-survivors.local-mod.auto.v1";
   const BACKUP_KEY = "ro-survivors.local-mod.last-backup.v1";
   const CHARS_KEY = "ro-survivors.characters.v1";
   const ACCOUNT_KEY = "ro-survivors.account.v1";
@@ -68,6 +69,26 @@
   ];
   const AFFIX_BY_STAT = Object.fromEntries(AFFIX_META.map((a) => [a.stat, a]));
   const JEWEL_COLOR_LABELS = { g: "綠 (全部位六維)", r: "紅 (武器/盾 技能傷)", y: "黃 (飾品 技能強化)", o: "橘 (頭飾 輸出)", b: "藍 (防具/披肩/鞋 防禦)" };
+  const ASPECT_DEFAULT_ORDER = ["targets", "count", "area", "duration", "pierce", "effect", "speed", "reach", "cd", "dmg"];
+  const ASPECT_META = {
+    targets:  { label: "+1 目標",       capped: true },
+    count:    { label: "+1 投射物/數量", capped: true },
+    area:     { label: "範圍",          capped: true },
+    duration: { label: "持續時間",      capped: true },
+    pierce:   { label: "穿透",          capped: true },
+    effect:   { label: "特殊效果",      capped: true },
+    speed:    { label: "攻速/投射速度", capped: true },
+    reach:    { label: "射程",          capped: true },
+    cd:       { label: "冷卻縮減",      capped: false },
+    dmg:      { label: "傷害",          capped: false },
+  };
+  const CHEST_SLOT_META = [
+    { id: "potion",   label: "藥水 (Potion)" },
+    { id: "elixir",   label: "秘藥 (Elixir)" },
+    { id: "blessing", label: "祝福 (Blessing)" },
+    { id: "dish",     label: "料理 (Dish)" },
+    { id: "deity",    label: "神器／神格 (無限之塔)" },
+  ];
 
   const DEFAULT_CFG = {
     infReroll: false,
@@ -159,6 +180,517 @@
 
   let cfg = loadCfg();
   let activeChar = null;
+  let runChar = null;
+  let activeGame = null;
+  let expandedAutoSkill = "";
+  const skillAspectsCache = new Map();
+
+  // ---------- 自動選卡方案存取與角色技能／寶箱讀取 ----------
+  function loadAutoStore() {
+    const raw = readJson(AUTO_KEY, {});
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  }
+
+  function saveAutoPlan(charId, plan) {
+    if (!charId) return;
+    const store = loadAutoStore();
+    store[charId] = plan;
+    try {
+      localStorage.setItem(AUTO_KEY, JSON.stringify(store));
+    } catch {}
+  }
+
+  function defaultChestPlan() {
+    return {
+      potion:   { item: "", max: 0 },
+      elixir:   { item: "", max: 0 },
+      blessing: { item: "", max: 0 },
+      dish:     { item: "", max: 0 },
+      deity:    { item: "__auto__", max: 0 },
+    };
+  }
+
+  function getSkillLegalAspects(skillId) {
+    if (skillAspectsCache.has(skillId)) return [...skillAspectsCache.get(skillId)];
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    const def = bridge && bridge.skills ? bridge.skills[skillId] : null;
+    if (!def || def.kind === "passive") {
+      skillAspectsCache.set(skillId, []);
+      return [];
+    }
+    let list = [];
+    if (typeof def.create === "function") {
+      try {
+        const inst = def.create();
+        const raw = typeof inst.upgradeAspects === "function" ? inst.upgradeAspects() : [];
+        const canCount = typeof inst.countLeft === "function" ? inst.countLeft() > 0 : true;
+        list = raw.filter((a) => !(a === "count" && !canCount));
+        if (Array.isArray(inst.effects) && inst.effects.length > 0 && !list.includes("effect")) {
+          list.push("effect");
+        }
+      } catch {}
+    }
+    if (!list.length) {
+      const gu = bridge && bridge.skillTypes ? bridge.skillTypes : null;
+      if (gu && def.type && gu[def.type] && Array.isArray(gu[def.type].aspects)) {
+        list = [...gu[def.type].aspects];
+      }
+    }
+    const ordered = ASPECT_DEFAULT_ORDER.filter((a) => list.includes(a));
+    for (const a of list) if (!ordered.includes(a)) ordered.push(a);
+    skillAspectsCache.set(skillId, ordered);
+    return [...ordered];
+  }
+
+  function buildCharSkillCatalog(ch) {
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    if (!ch || !bridge || !bridge.skills) return { items: [], maxActive: 4, wtype: "" };
+    const acc = readJson(ACCOUNT_KEY, { inventory: [] });
+    const charWithInv = { ...ch, inventory: Array.isArray(ch.inventory) ? ch.inventory : (Array.isArray(acc.inventory) ? acc.inventory : []) };
+    let ld = null;
+    try {
+      if (typeof bridge.loadout === "function") ld = bridge.loadout(charWithInv);
+    } catch {}
+    const wtype = ld && ld.weapon ? (ld.weapon.wtype || "") : "";
+    const hasShield = !!(ld && ld.shield);
+    let learned = ld && Array.isArray(ld.learned) ? ld.learned : [];
+    if (!learned.length && ch.talents && bridge.talents) {
+      const jobs = typeof bridge.jobChain === "function" ? bridge.jobChain(ch.job) : [ch.job];
+      learned = [];
+      for (const [tid, lv] of Object.entries(ch.talents)) {
+        const tdef = bridge.talents[tid];
+        if (tdef && lv > 0 && jobs.includes(tdef.job) && tdef.learn) learned.push(tdef.learn);
+      }
+    }
+    const basicId = typeof bridge.basicForWtype === "function" ? bridge.basicForWtype(wtype || void 0) : "";
+    const seen = new Set();
+    const items = [];
+    const pushSkill = (id, isBasic) => {
+      if (!id || seen.has(id)) return;
+      const def = bridge.skills[id];
+      if (!def) return;
+      if (!isBasic) {
+        if (def.needsShield && !hasShield) return;
+        if (Array.isArray(def.weapons) && def.weapons.length && !def.weapons.includes(wtype)) return;
+      }
+      seen.add(id);
+      const isPassive = def.kind === "passive";
+      items.push({
+        id,
+        name: def.name || id,
+        isBasic: !!isBasic,
+        isPassive,
+        aspects: isPassive ? [] : getSkillLegalAspects(id),
+      });
+    };
+    if (basicId) pushSkill(basicId, true);
+    if (ld && Array.isArray(ld.starts)) {
+      for (const st of ld.starts) if (st && st.skill) pushSkill(st.skill, false);
+    }
+    if (typeof bridge.classSkills === "function") {
+      try {
+        for (const entry of bridge.classSkills(ch.job, learned)) {
+          if (entry && entry.id) pushSkill(entry.id, false);
+        }
+      } catch {}
+    }
+    const jobRank = typeof bridge.jobChain === "function" ? bridge.jobChain(ch.job).length : 1;
+    return { items, maxActive: jobRank >= 2 ? 5 : 4, wtype };
+  }
+
+  function mergeAspects(saved, legal) {
+    if (!legal.length) return [];
+    const legalSet = new Set(legal);
+    const out = [];
+    if (Array.isArray(saved)) {
+      for (const a of saved) if (legalSet.has(a) && !out.includes(a)) out.push(a);
+    }
+    for (const a of legal) if (!out.includes(a)) out.push(a);
+    return out;
+  }
+
+  function getCharAutoPlan(ch) {
+    const store = loadAutoStore();
+    const raw = ch && ch.id && store[ch.id] && typeof store[ch.id] === "object" ? store[ch.id] : {};
+    const catalog = ch ? buildCharSkillCatalog(ch) : { items: [], maxActive: 4, wtype: "" };
+    const catById = new Map(catalog.items.map((it) => [it.id, it]));
+    const savedSkills = Array.isArray(raw.skills) ? raw.skills : [];
+    const seen = new Set();
+    const skills = [];
+    for (const s of savedSkills) {
+      if (!s || !s.id || seen.has(s.id)) continue;
+      seen.add(s.id);
+      const meta = catById.get(s.id);
+      skills.push({
+        id: s.id,
+        enabled: !!s.enabled,
+        aspects: meta ? mergeAspects(s.aspects, meta.aspects) : (Array.isArray(s.aspects) ? [...s.aspects] : []),
+      });
+    }
+    // 新出現的普攻武器插到最前面並預設勾選，其餘新解鎖技能附在後面預設不勾
+    for (const it of catalog.items) {
+      if (seen.has(it.id)) continue;
+      seen.add(it.id);
+      const entry = { id: it.id, enabled: it.isBasic, aspects: [...it.aspects] };
+      if (it.isBasic) skills.unshift(entry);
+      else skills.push(entry);
+    }
+    const chests = defaultChestPlan();
+    if (raw.chests && typeof raw.chests === "object") {
+      for (const m of CHEST_SLOT_META) {
+        const src = raw.chests[m.id];
+        if (src && typeof src === "object") {
+          chests[m.id] = {
+            item: typeof src.item === "string" ? src.item : chests[m.id].item,
+            max: Math.max(0, Math.min(99, Math.floor(Number(src.max) || 0))),
+          };
+        }
+      }
+    }
+    return {
+      enabled: !!raw.enabled,
+      chestEnabled: !!raw.chestEnabled,
+      autoDeity: raw.autoDeity !== false,
+      autoReroll: raw.autoReroll !== false,
+      autoSwitchGold: raw.autoSwitchGold !== false,
+      skills,
+      chests,
+      _catalog: catalog,
+    };
+  }
+
+  function stripPlanForSave(plan) {
+    return {
+      enabled: !!plan.enabled,
+      chestEnabled: !!plan.chestEnabled,
+      autoDeity: !!plan.autoDeity,
+      autoReroll: !!plan.autoReroll,
+      autoSwitchGold: !!plan.autoSwitchGold,
+      skills: (plan.skills || []).map((s) => ({ id: s.id, enabled: !!s.enabled, aspects: Array.isArray(s.aspects) ? [...s.aspects] : [] })),
+      chests: plan.chests || defaultChestPlan(),
+    };
+  }
+
+  function getActiveRunPlan(chOverride) {
+    const ch = chOverride || runChar || activeChar;
+    if (!ch || !ch.id) return null;
+    return getCharAutoPlan(ch);
+  }
+
+  function isWeaponMissingPlus1(w, skillCfg, q) {
+    if (!w || !skillCfg) return false;
+    const legal = typeof w.upgradeAspects === "function" ? w.upgradeAspects() : [];
+    const banned = q && q.upBanned && typeof q.upBanned.get === "function" ? q.upBanned.get(w.id) : null;
+    const up = w.up || {};
+    if (legal.includes("count") && (!banned || !banned.has("count"))) {
+      const left = typeof w.countLeft === "function" ? w.countLeft() : 0;
+      if (left > 1e-9 && 10 - (up.count || 0) > 1e-9) return true;
+    }
+    if (legal.includes("targets") && (!banned || !banned.has("targets"))) {
+      const tc = typeof w.targetCardCap === "function" ? w.targetCardCap() : null;
+      const tmax = tc !== null && tc !== void 0 ? Math.min(tc, 4) : 4;
+      if (tmax - (up.targets || 0) > 1e-9) return true;
+    }
+    return false;
+  }
+
+  function areCheckedPlus1Done(q, plan) {
+    if (!q || !plan) return false;
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    const catIds = new Set((plan._catalog && plan._catalog.items ? plan._catalog.items : []).map((i) => i.id));
+    const enabled = plan.skills.filter((s) => s.enabled && (!catIds.size || catIds.has(s.id)));
+    if (!enabled.length) return false;
+    const learnedWeapons = new Map((q.weapons || []).map((w) => [w.id, w]));
+    const slotsFull = Array.isArray(q.slots) && typeof q.maxSkills === "number" && q.slots.length >= q.maxSkills;
+    for (const s of enabled) {
+      if (q.banished && q.banished.has(s.id)) continue;
+      const def = bridge && bridge.skills ? bridge.skills[s.id] : null;
+      if (def && def.kind === "passive") continue;
+      const w = learnedWeapons.get(s.id);
+      if (!w) {
+        // 仍有已勾選的主動技尚未學到且技能格未滿，先不要切金卡
+        if (!slotsFull && !(bridge && typeof bridge.isBasic === "function" && bridge.isBasic(s.id))) return false;
+        continue;
+      }
+      if (isWeaponMissingPlus1(w, s, q)) return false;
+    }
+    return true;
+  }
+
+  function getEffectiveRarityMode() {
+    const plan = getActiveRunPlan();
+    if (plan && plan.enabled && plan.autoSwitchGold && activeGame) {
+      return areCheckedPlus1Done(activeGame, plan) ? "gold" : "plus1";
+    }
+    return cfg.cardRarityMode || "normal";
+  }
+
+  function scoreLevelCard(card, q, plan) {
+    if (!card) return -999999;
+    if (card.id === "potion") return 1;
+    const enabledList = plan.skills.filter((s) => s.enabled);
+    const sIdx = enabledList.findIndex((s) => s.id === card.id);
+    if (sIdx < 0) return -10000 + (card.rarity || 0) * 10;
+
+    const skillCfg = enabledList[sIdx];
+    const total = enabledList.length;
+    const skillRankBonus = (total - sIdx) * 100;
+
+    // 第 1 層：優先把勾選的新技能學齊
+    if (card.isNew) return 1000000 + skillRankBonus;
+
+    // 被動技能升級：放進終局階層，照技能優先順序與品質加權
+    if (!card.upgrade) return 100000 + (total - sIdx) * 500 + (card.rarity || 0) * 20;
+
+    const parts = Array.isArray(card.upgrade.parts) && card.upgrade.parts.length ? card.upgrade.parts : [card.upgrade];
+    const aspectsOrder = Array.isArray(skillCfg.aspects) && skillCfg.aspects.length ? skillCfg.aspects : ASPECT_DEFAULT_ORDER;
+    const maxA = aspectsOrder.length + 1;
+
+    let hasPlus1 = false;
+    let hasCapped = false;
+    let bestPlus1Order = 0;
+    let cappedSum = 0;
+    let uncappedSum = 0;
+
+    for (const p of parts) {
+      const a = p && p.aspect ? p.aspect : "";
+      const idx = aspectsOrder.indexOf(a);
+      const weight = idx >= 0 ? (maxA - idx) : 1;
+      if (a === "count" || a === "targets") {
+        hasPlus1 = true;
+        if (weight > bestPlus1Order) bestPlus1Order = weight;
+      } else if (ASPECT_META[a] && ASPECT_META[a].capped) {
+        hasCapped = true;
+        cappedSum += weight * 60;
+      } else {
+        uncappedSum += weight * 30;
+      }
+    }
+
+    // 第 2 層：+1 目標 / +1 投射物（最優先）
+    if (hasPlus1) {
+      return 500000 + skillRankBonus + bestPlus1Order * 200 + (card.rarity || 0) * 5;
+    }
+    // 第 3 層：該技能的有限上限詞條（範圍、持續時間、穿透、特效、攻速、射程）
+    if (hasCapped) {
+      return 250000 + skillRankBonus + cappedSum + uncappedSum + (card.rarity || 0) * 25;
+    }
+    // 第 4 層：所有有限詞條滿後的無上限終局詞條（傷害、冷卻）→ 依技能優先順序＋詞條順序無限疊加
+    return 100000 + (total - sIdx) * 500 + uncappedSum + (card.rarity || 0) * 40 + (parts.length > 1 ? 80 : 0);
+  }
+
+  function pickBestCard(hand, q, plan) {
+    let best = hand[0];
+    let bestScore = -Infinity;
+    for (const c of hand) {
+      const sc = scoreLevelCard(c, q, plan);
+      if (sc > bestScore) {
+        bestScore = sc;
+        best = c;
+      }
+    }
+    return { best, bestScore };
+  }
+
+  function handleLevelUp(q, initialHand, ch, onDone) {
+    activeGame = q;
+    const plan = getActiveRunPlan(ch);
+    let hand = Array.isArray(initialHand) ? [...initialHand] : [];
+    if (!hand.length) {
+      if (q.state !== "levelup" && typeof onDone === "function") onDone();
+      return;
+    }
+    if (!plan || !plan.enabled) {
+      q.choose(hand[0]);
+      if (q.state !== "levelup" && typeof onDone === "function") onDone();
+      return;
+    }
+
+    const canReroll = !!(plan.autoReroll && cfg.infReroll);
+    const plus1Pending = plan.autoSwitchGold ? !areCheckedPlus1Done(q, plan) : false;
+    const slotsOpen = Array.isArray(q.slots) && typeof q.maxSkills === "number" && q.slots.length < q.maxSkills;
+    const enabledList = plan.skills.filter((s) => s.enabled);
+    const hasUnlearnedChecked = enabledList.some((s) => {
+      if (q.banished && q.banished.has(s.id)) return false;
+      const lv = typeof q.skillLevel === "function" ? q.skillLevel(s.id) : 0;
+      if (lv > 0) return false;
+      const def = globalThis.__RO_MOD_BRIDGE?.skills?.[s.id];
+      if (def && def.kind === "passive") return slotsOpen;
+      return slotsOpen;
+    });
+
+    // 若 autoSwitchGold 剛在上一級達標而本次 hand 仍是非金卡，先用 rerollDeck 刷新一手
+    const wantGold = getEffectiveRarityMode() === "gold";
+    let { best, bestScore } = pickBestCard(hand, q, plan);
+
+    if (canReroll && typeof q.rerollDeck === "function") {
+      const MAX_TRIES = 15;
+      for (let tries = 0; tries < MAX_TRIES; tries++) {
+        const needNew = hasUnlearnedChecked && bestScore < 1000000 && tries < 8;
+        const needPlus1 = plus1Pending && !hasUnlearnedChecked && bestScore < 500000;
+        const needChecked = bestScore < 0;
+        const needGoldRefresh = wantGold && !best.isNew && best.id !== "potion" && (best.rarity || 0) < 4 && tries < 3;
+        if (!needNew && !needPlus1 && !needChecked && !needGoldRefresh) break;
+        const next = q.rerollDeck(hand);
+        if (!Array.isArray(next) || !next.length) break;
+        hand = next;
+        ({ best, bestScore } = pickBestCard(hand, q, plan));
+      }
+      // 若選中的卡片正好是同時支援 targets & count 的武器（如弓），且玩家偏好其中一項，單張 reroll 試著切到最優先那項
+      if (best && !best.isNew && best.upgrade && !best.upgrade.parts && typeof q.rerollCard === "function") {
+        const skillCfg = enabledList.find((s) => s.id === best.id);
+        const w = (q.weapons || []).find((x) => x.id === best.id);
+        if (skillCfg && w && (best.upgrade.aspect === "count" || best.upgrade.aspect === "targets")) {
+          const wantFirst = skillCfg.aspects.find((a) => a === "targets" || a === "count");
+          if (wantFirst && best.upgrade.aspect !== wantFirst) {
+            const alt = q.rerollCard(best);
+            if (alt && scoreLevelCard(alt, q, plan) > bestScore) {
+              best = alt;
+            }
+          }
+        }
+      }
+    }
+
+    q.choose(best || hand[0]);
+    if (q.state !== "levelup" && typeof onDone === "function") onDone();
+  }
+
+  function handleSkillDeity(q, candidates, onDone) {
+    activeGame = q;
+    const plan = getActiveRunPlan();
+    const list = Array.isArray(candidates) && candidates.length ? candidates : (typeof q.skillDeitySkills === "function" ? q.skillDeitySkills() : []);
+    if (!list.length) {
+      if (q.state !== "levelup" && typeof onDone === "function") onDone();
+      return;
+    }
+    let chosen = list[0];
+    if (plan && Array.isArray(plan.skills)) {
+      const enabledIds = plan.skills.filter((s) => s.enabled).map((s) => s.id);
+      const found = enabledIds.find((id) => list.includes(id));
+      if (found) chosen = found;
+    }
+    q.chooseSkillDeity(chosen);
+    if (q.state !== "levelup" && typeof onDone === "function") onDone();
+  }
+
+  function resolveAutoDeityTarget(q, plan) {
+    if (!q || !plan) return "";
+    const learned = new Set((q.slots || []).concat((q.weapons || []).map((w) => w.id)));
+    const first = plan.skills.find((s) => s.enabled && learned.has(s.id));
+    return first ? first.id : "";
+  }
+
+  function applyChestMaxBans(q, plan) {
+    if (!q || !q.runItems || !q.runItems.slots || !plan || !plan.chests) return;
+    for (const m of CHEST_SLOT_META) {
+      const rule = plan.chests[m.id];
+      if (!rule) continue;
+      const cur = q.runItems.slots.get(m.id);
+      if (cur && rule.max > 0 && Array.isArray(cur.vals) && cur.vals.length >= rule.max) {
+        q.banishedItems && q.banishedItems.add(cur.item);
+        q.focusedItems && q.focusedItems.delete(cur.item);
+      }
+    }
+  }
+
+  function scoreChestCard(card, q, plan) {
+    if (!card || !plan || !plan.chests) return -1000;
+    const rule = plan.chests[card.slot];
+    const cur = q.runItems && q.runItems.slots ? q.runItems.slots.get(card.slot) : null;
+    if (!rule) return 0;
+    if (rule.item === "__ban__") return -5000;
+    if (cur && rule.max > 0 && Array.isArray(cur.vals) && cur.vals.length >= rule.max) return -4000;
+
+    let wantItem = rule.item;
+    if (card.slot === "deity" && wantItem === "__auto__") {
+      wantItem = resolveAutoDeityTarget(q, plan);
+    }
+
+    const isReplace = !!(cur && cur.item !== card.item);
+    if (wantItem) {
+      if (card.item === wantItem) {
+        // 精準命中目標（即使要替換身上非目標裝也優先）
+        return 10000 + (card.quality || 0) * 50 - (cur ? (cur.vals ? cur.vals.length : 0) : 0);
+      }
+      // 不是目標物品：絕不覆蓋已經裝備的目標物品
+      if (cur && cur.item === wantItem) return -6000;
+      return isReplace ? -3000 : -1000 + (card.quality || 0) * 10;
+    }
+
+    // 設為「任意」：優先不覆蓋且未達上限的卡
+    return isReplace ? -2000 : 500 + (card.quality || 0) * 50;
+  }
+
+  function hasAnyUnfilledChestGoal(q, plan) {
+    if (!q || !plan || !plan.chests) return false;
+    for (const m of CHEST_SLOT_META) {
+      if (m.id === "deity" && !q.endless) continue;
+      const rule = plan.chests[m.id];
+      if (!rule || rule.item === "__ban__") continue;
+      const cur = q.runItems && q.runItems.slots ? q.runItems.slots.get(m.id) : null;
+      if (!cur) return true;
+      let wantItem = rule.item;
+      if (m.id === "deity" && wantItem === "__auto__") wantItem = resolveAutoDeityTarget(q, plan);
+      if (wantItem && cur.item !== wantItem) return true;
+      if (rule.max === 0 || (Array.isArray(cur.vals) && cur.vals.length < rule.max)) return true;
+    }
+    return false;
+  }
+
+  function handleChest(q, initialHand, onDone) {
+    activeGame = q;
+    const plan = getActiveRunPlan();
+    let hand = Array.isArray(initialHand) ? [...initialHand] : [];
+    if (!hand.length) {
+      if (q.state !== "levelup" && typeof onDone === "function") onDone();
+      return;
+    }
+    if (plan && plan.chestEnabled) {
+      applyChestMaxBans(q, plan);
+      const pickBestChest = (cards) => {
+        let best = null;
+        let bestScore = -Infinity;
+        for (const c of cards) {
+          const sc = scoreChestCard(c, q, plan);
+          if (sc > bestScore) {
+            bestScore = sc;
+            best = c;
+          }
+        }
+        return { best, bestScore };
+      };
+      let { best, bestScore } = pickBestChest(hand);
+      const canReroll = !!(plan.autoReroll && cfg.infReroll && typeof q.rerollChest === "function");
+      if (canReroll && bestScore < 500 && hasAnyUnfilledChestGoal(q, plan)) {
+        for (let tries = 0; tries < 15; tries++) {
+          const next = q.rerollChest(hand);
+          if (!Array.isArray(next) || !next.length) break;
+          hand = next;
+          ({ best, bestScore } = pickBestChest(hand));
+          if (bestScore >= 500) break;
+        }
+      }
+      // 若命中理想目標（>=500）直接選；否則 5 類全達上限或無命中，依原版自動邏輯隨機挑一張不覆蓋裝備的卡
+      if (best && bestScore >= 500) {
+        q.chooseChest(best);
+      } else {
+        const safe = hand.filter((u) => {
+          const cur = q.runItems && q.runItems.slots ? q.runItems.slots.get(u.slot) : null;
+          return !cur || cur.item === u.item;
+        });
+        const pool = safe.length ? safe : hand;
+        const focused = pool.find((u) => q.focusedItems && q.focusedItems.has(u.item));
+        const fallback = focused || pool[Math.floor(Math.random() * pool.length)];
+        q.chooseChest(fallback);
+      }
+      // 選完後再檢查一次是否剛好達上限，立刻補放逐
+      applyChestMaxBans(q, plan);
+    } else {
+      q.chooseChest(hand[0]);
+    }
+    if (q.state !== "levelup" && typeof onDone === "function") onDone();
+  }
 
   const api = {
     get: () => cfg,
@@ -166,6 +698,33 @@
     setActiveChar: (ch) => {
       activeChar = ch && typeof ch === "object" ? ch : null;
     },
+    setRunChar: (ch) => {
+      runChar = ch && typeof ch === "object" ? ch : null;
+      if (runChar) activeChar = runChar;
+    },
+    syncGame: (g) => {
+      if (g && typeof g === "object") activeGame = g;
+    },
+    getEffectiveRarityMode: () => getEffectiveRarityMode(),
+    wantsAutoLevelUp: (q, ch) => {
+      if (q) activeGame = q;
+      if (ch) runChar = ch;
+      const p = getActiveRunPlan(ch);
+      return !!(p && p.enabled);
+    },
+    handleLevelUp: (q, hand, ch, onDone) => handleLevelUp(q, hand, ch, onDone),
+    wantsAutoDeity: (q) => {
+      if (q) activeGame = q;
+      const p = getActiveRunPlan();
+      return !!(p && p.enabled && p.autoDeity);
+    },
+    handleSkillDeity: (q, cands, onDone) => handleSkillDeity(q, cands, onDone),
+    wantsAutoChest: (q) => {
+      if (q) activeGame = q;
+      const p = getActiveRunPlan();
+      return !!(p && p.chestEnabled);
+    },
+    handleChest: (q, hand, onDone) => handleChest(q, hand, onDone),
     getBonusStat: (charObj) => {
       const target = charObj || activeChar;
       const charVal = Math.floor(Number(target && target._modBonusStat) || 0);
@@ -305,6 +864,13 @@
       "#ro-local-mod .rm-stat input{width:62px}",
       "#ro-local-mod .rm-list{max-height:220px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;padding-right:4px}",
       "#ro-local-mod .rm-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px;border-radius:6px;background:rgba(15,23,42,.5)}",
+      "#ro-local-mod .rm-auto-card{display:flex;flex-direction:column;gap:6px;padding:6px 8px;border-radius:6px;background:rgba(15,23,42,.55);border:1px solid rgba(148,163,184,.16)}",
+      "#ro-local-mod .rm-auto-card.on{border-color:rgba(96,165,250,.55);background:rgba(30,58,138,.18)}",
+      "#ro-local-mod .rm-auto-sub{padding:6px 8px;border-top:1px dashed rgba(148,163,184,.22);display:flex;flex-direction:column;gap:4px}",
+      "#ro-local-mod .rm-tag{font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(148,163,184,.2);color:#cbd5e1}",
+      "#ro-local-mod .rm-tag.w{background:rgba(251,191,36,.2);color:#fde68a}",
+      "#ro-local-mod .rm-tag.p{background:rgba(167,139,250,.2);color:#ddd6fe}",
+      "#ro-local-mod .rm-tag.inf{background:rgba(52,211,153,.18);color:#a7f3d0}",
       "#ro-local-mod .rm-muted{color:#94a3b8;font-size:11px}",
       "#ro-local-mod .rm-msg{padding:7px 10px;border-radius:6px;background:rgba(34,197,94,.16);border:1px solid rgba(34,197,94,.35);color:#bbf7d0;font-size:12px}",
     ].join("");
@@ -897,10 +1463,152 @@
     `;
   }
 
+  function getChestOptionsBySlot(slotId, ch, plan) {
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    if (slotId === "deity") {
+      const cat = plan && plan._catalog ? plan._catalog.items : [];
+      const opts = [
+        { id: "__auto__", label: "自動跟隨最優先已學技能" },
+        { id: "", label: "任意（不指定）" },
+        { id: "__ban__", label: "不拿（跳過此類）" },
+      ];
+      for (const s of cat) {
+        if (!s.isPassive && !s.isBasic) opts.push({ id: s.id, label: `${s.name} 神格` });
+      }
+      return opts;
+    }
+    const opts = [
+      { id: "", label: "任意（不指定）" },
+      { id: "__ban__", label: "不拿（跳過此類）" },
+    ];
+    const items = bridge && bridge.chestItems ? Object.values(bridge.chestItems) : [];
+    for (const it of items) {
+      if (!it || it.slot !== slotId) continue;
+      opts.push({ id: it.id, label: it.name || it.id });
+    }
+    return opts;
+  }
+
+  function renderAutoTab() {
+    const chars = readJson(CHARS_KEY, []);
+    if (!Array.isArray(chars) || !chars.length) {
+      return `<div class="rm-group"><div class="rm-muted">目前尚無角色存檔，請先在遊戲內建立角色後再開啟設定。</div></div>`;
+    }
+    if (!selectedCharId || !chars.some((c) => c.id === selectedCharId)) {
+      selectedCharId = (runChar && chars.some((c) => c.id === runChar.id)) ? runChar.id : chars[0].id;
+    }
+    const ch = chars.find((c) => c.id === selectedCharId) || chars[0];
+    const plan = getCharAutoPlan(ch);
+    const catalog = plan._catalog || { items: [], maxActive: 4, wtype: "" };
+    const catMap = new Map(catalog.items.map((it) => [it.id, it]));
+    const visibleSkills = plan.skills.filter((s) => catMap.has(s.id));
+    const enabledCount = visibleSkills.filter((s) => s.enabled).length;
+    const enabledNonBasic = visibleSkills.filter((s) => s.enabled && !catMap.get(s.id).isBasic).length;
+    const effMode = activeGame && runChar && runChar.id === ch.id ? getEffectiveRarityMode() : "";
+
+    return `
+      <div class="rm-group">
+        <div class="rm-row">
+          <span class="rm-sec">設定對象角色（各角色獨立儲存）</span>
+          <select id="rm-auto-char" style="flex:1;max-width:300px">
+            ${chars.map((c) => `<option value="${esc(c.id)}" ${c.id === ch.id ? "selected" : ""}>${esc(c.name)} · ${esc(c.job)} (Lv.${c.level ?? 1})</option>`).join("")}
+          </select>
+        </div>
+        <label class="rm-chk"><input type="checkbox" data-auto-chk="enabled" ${plan.enabled ? "checked" : ""}>啟用戰鬥自動選技能卡（進場不彈窗，自動照下方順序選取）</label>
+        <label class="rm-chk"><input type="checkbox" data-auto-chk="autoSwitchGold" ${plan.autoSwitchGold ? "checked" : ""}>勾選技能 +1 全滿後，自動從「必定 +1」切換成「必出金卡」</label>
+        <label class="rm-chk"><input type="checkbox" data-auto-chk="chestEnabled" ${plan.chestEnabled ? "checked" : ""}>啟用戰鬥自動選寶箱卡（達上限後自動放逐，全達上限切回原版自動選）</label>
+        <div class="rm-row">
+          <label class="rm-chk" style="font-weight:400"><input type="checkbox" data-auto-chk="autoReroll" ${plan.autoReroll ? "checked" : ""}>未命中目標自動翻牌（需開無限翻牌，上限 15 次）</label>
+          <label class="rm-chk" style="font-weight:400"><input type="checkbox" data-auto-chk="autoDeity" ${plan.autoDeity ? "checked" : ""}>自動領神祇</label>
+        </div>
+        ${effMode ? `<div class="rm-muted">目前對局品質模式：<b>${effMode === "plus1" ? "必定 +1（尚有技能 +1 未滿）" : effMode === "gold" ? "必出金卡（+1 已全滿）" : esc(effMode)}</b></div>` : ""}
+      </div>
+
+      <div class="rm-group">
+        <div class="rm-row">
+          <span class="rm-sec">戰鬥技能清單與個別詞條優先序（已勾選 ${enabledCount} 項，建議武器 + ${catalog.maxActive} 技能）</span>
+        </div>
+        <div class="rm-muted">
+          依本角色職業、已點天賦與目前武器自動列出（武器外已勾選 ${enabledNonBasic}/${catalog.maxActive}）。順序越上越優先；進戰鬥後會先湊齊勾選技能 → 抽滿各技能 +1 → 補滿有限詞條（範圍／持續等）→ 最後自動無限衝傷害／冷卻（未勾技能不放逐、權重最低）。
+        </div>
+        <div class="rm-list" style="max-height:270px;gap:6px">
+          ${visibleSkills.length ? visibleSkills.map((sk, idx) => {
+            const meta = catMap.get(sk.id);
+            const isExp = expandedAutoSkill === sk.id;
+            const tagHtml = meta.isBasic
+              ? `<span class="rm-tag w">裝備武器</span>`
+              : meta.isPassive
+              ? `<span class="rm-tag p">被動</span>`
+              : `<span class="rm-tag">主動</span>`;
+            const preview = !meta.isPassive && sk.aspects.length
+              ? sk.aspects.slice(0, 4).map((a) => (ASPECT_META[a] ? ASPECT_META[a].label : a)).join(" › ") + (sk.aspects.length > 4 ? " …" : "")
+              : "";
+            return `<div class="rm-auto-card ${sk.enabled ? "on" : ""}">
+              <div class="rm-row" style="gap:6px">
+                <label class="rm-chk" style="flex:1;min-width:160px;gap:6px">
+                  <input type="checkbox" data-auto-sk-en="${esc(sk.id)}" ${sk.enabled ? "checked" : ""}>
+                  <span class="rm-muted" style="min-width:18px">#${idx + 1}</span>
+                  <span>${esc(meta.name)}</span>
+                  ${tagHtml}
+                </label>
+                <div class="rm-row" style="gap:3px">
+                  <button type="button" class="rm-btn xs sub" data-auto-sk-move="${esc(sk.id)}" data-dir="-1" ${idx === 0 ? "disabled style='opacity:.4'" : ""}>▲</button>
+                  <button type="button" class="rm-btn xs sub" data-auto-sk-move="${esc(sk.id)}" data-dir="1" ${idx === visibleSkills.length - 1 ? "disabled style='opacity:.4'" : ""}>▼</button>
+                  ${meta.isPassive
+                    ? `<span class="rm-muted" style="padding:0 4px">無詞條</span>`
+                    : `<button type="button" class="rm-btn xs ${isExp ? "" : "sub"}" data-auto-sk-exp="${esc(sk.id)}">${isExp ? "收合詞條 ▴" : "詞條排序 ▾"}</button>`}
+                </div>
+              </div>
+              ${!isExp && preview ? `<div class="rm-muted" style="padding-left:24px">優先序：${esc(preview)}</div>` : ""}
+              ${isExp && !meta.isPassive ? `<div class="rm-auto-sub">
+                <div class="rm-row">
+                  <span class="rm-muted">此技能專屬詞條順序（越上方越優先，有限詞條滿後自動衝 ∞ 詞條）</span>
+                  <button type="button" class="rm-btn xs sub" data-auto-asp-reset="${esc(sk.id)}">重設推薦</button>
+                </div>
+                ${sk.aspects.map((asp, aIdx) => {
+                  const am = ASPECT_META[asp] || { label: asp, capped: true };
+                  return `<div class="rm-item" style="padding:3px 6px">
+                    <span><span class="rm-muted">${aIdx + 1}.</span> ${esc(am.label)} ${am.capped ? `<span class="rm-tag">有限</span>` : `<span class="rm-tag inf">∞無上限</span>`}</span>
+                    <div class="rm-row" style="gap:3px">
+                      <button type="button" class="rm-btn xs sub" data-auto-asp-move="${esc(sk.id)}" data-asp="${esc(asp)}" data-dir="-1" ${aIdx === 0 ? "disabled style='opacity:.4'" : ""}>▲</button>
+                      <button type="button" class="rm-btn xs sub" data-auto-asp-move="${esc(sk.id)}" data-asp="${esc(asp)}" data-dir="1" ${aIdx === sk.aspects.length - 1 ? "disabled style='opacity:.4'" : ""}>▼</button>
+                    </div>
+                  </div>`;
+                }).join("")}
+              </div>` : ""}
+            </div>`;
+          }).join("") : `<div class="rm-muted">尚未讀到技能表，請等遊戲完全載入後再開啟 F9 面板。</div>`}
+        </div>
+      </div>
+
+      <div class="rm-group">
+        <div class="rm-sec">寶箱 5 種類自動選擇與上限放逐</div>
+        <div class="rm-muted">設定每類要拿的寶箱卡與數量上限（拿滿幾張，填 0 代表不限）。拿滿後自動放逐該物品不再浪費寶箱格；5 類全達上限後自動切回原版隨機選取。</div>
+        <div style="display:flex;flex-direction:column;gap:6px">
+          ${CHEST_SLOT_META.map((slot) => {
+            const rule = plan.chests[slot.id] || { item: "", max: 0 };
+            const opts = getChestOptionsBySlot(slot.id, ch, plan);
+            return `<div class="rm-item" style="flex-wrap:wrap;gap:6px">
+              <span style="min-width:130px;font-weight:600">${esc(slot.label)}</span>
+              <select data-auto-chest-item="${slot.id}" style="flex:1;min-width:170px">
+                ${opts.map((o) => `<option value="${esc(o.id)}" ${rule.item === o.id ? "selected" : ""}>${esc(o.label)}</option>`).join("")}
+              </select>
+              <label class="rm-row" style="gap:4px;font-size:12px">上限
+                <input type="number" min="0" max="99" data-auto-chest-max="${slot.id}" value="${rule.max}" style="width:58px" title="拿滿幾張後自動放逐（0 = 不限）">
+              </label>
+            </div>`;
+          }).join("")}
+        </div>
+      </div>
+      <div class="rm-muted">提示：本頁所有勾選、順序與寶箱上限都會即時自動儲存（依角色獨立保存），不需重新整理，進戰鬥即生效。</div>
+    `;
+  }
+
   function renderPanel() {
     if (!panelEl) return;
     const tabs = [
       ["live", "即時金手指"],
+      ["auto", "自動選卡"],
       ["char", "角色與塔點"],
       ["gear", "身上裝備與寶石"],
       ["acc", "資源／寶石／卡片"],
@@ -908,6 +1616,7 @@
     ];
     let bodyHtml = "";
     if (activeTab === "live") bodyHtml = renderLiveTab();
+    else if (activeTab === "auto") bodyHtml = renderAutoTab();
     else if (activeTab === "char") bodyHtml = renderCharTab();
     else if (activeTab === "gear") bodyHtml = renderGearTab();
     else if (activeTab === "acc") bodyHtml = renderAccountTab();
@@ -1001,6 +1710,109 @@
     panelEl.querySelector("#rm-reset-live")?.addEventListener("click", () => {
       api.set({ infReroll: false, cardRarityMode: "normal", chestGold: false, baseExpMult: 1, jobExpMult: 1, gearDropMult: 1, cardDropMult: 1, unlockAllStages: false });
       setStatus("已將即時金手指全部恢復為原版預設。");
+    });
+
+    // 自動選卡分頁事件（即時自動儲存，免重整）
+    const mutateAutoPlan = (fn, msg) => {
+      const chars = readJson(CHARS_KEY, []);
+      const ch = chars.find((c) => c.id === selectedCharId) || chars[0];
+      if (!ch) return;
+      const plan = getCharAutoPlan(ch);
+      fn(plan, ch);
+      saveAutoPlan(ch.id, stripPlanForSave(plan));
+      if (msg) statusMsg = msg;
+      renderPanel();
+    };
+    panelEl.querySelector("#rm-auto-char")?.addEventListener("change", (e) => {
+      selectedCharId = e.target.value;
+      expandedAutoSkill = "";
+      statusMsg = "";
+      renderPanel();
+    });
+    panelEl.querySelectorAll("[data-auto-chk]").forEach((el) => {
+      el.addEventListener("change", () => {
+        mutateAutoPlan((plan) => { plan[el.dataset.autoChk] = el.checked; }, "已即時儲存自動選卡設定。");
+      });
+    });
+    panelEl.querySelectorAll("[data-auto-sk-en]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const sid = el.dataset.autoSkEn;
+        mutateAutoPlan((plan) => {
+          const item = plan.skills.find((s) => s.id === sid);
+          if (item) item.enabled = el.checked;
+        });
+      });
+    });
+    panelEl.querySelectorAll("[data-auto-sk-move]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sid = btn.dataset.autoSkMove;
+        const dir = Number(btn.dataset.dir);
+        mutateAutoPlan((plan) => {
+          const catSet = new Set((plan._catalog && plan._catalog.items ? plan._catalog.items : []).map((i) => i.id));
+          const visIdxs = [];
+          plan.skills.forEach((s, i) => { if (catSet.has(s.id)) visIdxs.push(i); });
+          const pos = visIdxs.findIndex((i) => plan.skills[i].id === sid);
+          const swapPos = pos + dir;
+          if (pos < 0 || swapPos < 0 || swapPos >= visIdxs.length) return;
+          const iA = visIdxs[pos], iB = visIdxs[swapPos];
+          const tmp = plan.skills[iA];
+          plan.skills[iA] = plan.skills[iB];
+          plan.skills[iB] = tmp;
+        });
+      });
+    });
+    panelEl.querySelectorAll("[data-auto-sk-exp]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sid = btn.dataset.autoSkExp;
+        expandedAutoSkill = expandedAutoSkill === sid ? "" : sid;
+        renderPanel();
+      });
+    });
+    panelEl.querySelectorAll("[data-auto-asp-move]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sid = btn.dataset.autoAspMove;
+        const asp = btn.dataset.asp;
+        const dir = Number(btn.dataset.dir);
+        mutateAutoPlan((plan) => {
+          const sk = plan.skills.find((s) => s.id === sid);
+          if (!sk || !Array.isArray(sk.aspects)) return;
+          const idx = sk.aspects.indexOf(asp);
+          const swap = idx + dir;
+          if (idx < 0 || swap < 0 || swap >= sk.aspects.length) return;
+          const tmp = sk.aspects[idx];
+          sk.aspects[idx] = sk.aspects[swap];
+          sk.aspects[swap] = tmp;
+        });
+      });
+    });
+    panelEl.querySelectorAll("[data-auto-asp-reset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sid = btn.dataset.autoAspReset;
+        mutateAutoPlan((plan) => {
+          const sk = plan.skills.find((s) => s.id === sid);
+          if (!sk) return;
+          const legal = getSkillLegalAspects(sid);
+          sk.aspects = ASPECT_DEFAULT_ORDER.filter((a) => legal.includes(a));
+          for (const a of legal) if (!sk.aspects.includes(a)) sk.aspects.push(a);
+        }, "已重設此技能詞條為推薦優先序。");
+      });
+    });
+    panelEl.querySelectorAll("[data-auto-chest-item]").forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const slot = sel.dataset.autoChestItem;
+        mutateAutoPlan((plan) => {
+          plan.chests[slot] = { ...(plan.chests[slot] || { item: "", max: 0 }), item: sel.value };
+        }, "已儲存寶箱目標設定。");
+      });
+    });
+    panelEl.querySelectorAll("[data-auto-chest-max]").forEach((inp) => {
+      inp.addEventListener("change", () => {
+        const slot = inp.dataset.autoChestMax;
+        const val = Math.max(0, Math.min(99, Math.floor(Number(inp.value) || 0)));
+        mutateAutoPlan((plan) => {
+          plan.chests[slot] = { ...(plan.chests[slot] || { item: "", max: 0 }), max: val };
+        }, "已儲存寶箱上限設定。");
+      });
     });
 
     panelEl.querySelector("#rm-char-select")?.addEventListener("change", (e) => {

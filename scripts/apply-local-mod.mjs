@@ -168,25 +168,72 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
-  // 6. 橋接遊戲內建卡片／關卡／裝備／技能／寶石中文資料表給 F9 面板使用
+  // 6. 橋接遊戲內建卡片／關卡／裝備／技能／寶石／天賦／寶箱中文資料表給 F9 面板使用
   results.push(
     applyReplace(
       out,
       "遊戲資料表橋接",
       /LV\(\)\.catch\(/,
-      `globalThis.__RO_MOD_BRIDGE={cards:Zt,cardName:jt,stages:We,stageName:Th,materials:Ut,monsters:Xe,items:Ae,itemName:to,skills:we,jewelFw:fw,jewelSlots:h_,jewelSkills:Gr,jewelParse:na,jewelName:Yn,jewelText:yi};LV().catch(`
+      `globalThis.__RO_MOD_BRIDGE={cards:Zt,cardName:jt,stages:We,stageName:Th,materials:Ut,monsters:Xe,items:Ae,itemName:to,skills:we,jewelFw:fw,jewelSlots:h_,jewelSkills:Gr,jewelParse:na,jewelName:Yn,jewelText:yi,loadout:yg,classSkills:VE,basicForWtype:bj,isBasic:bn,chestItems:Rs,chestSlots:Hi,skillTypes:Gu,talents:It,jobChain:ao};LV().catch(`
     )
   );
   out = results.at(-1).code;
 
-  // 7. 必定 +1 模式：身上尚缺 +1（count / targets）的技能給予高權重優先抽出
+  // 7. 必定 +1 模式（含自動選卡動態切換）：身上尚缺 +1（count / targets）的技能給予高權重優先抽出
   results.push(
     applyReplace(
       out,
       "必定 +1：缺 +1 技能高權重優先",
       /takeChoice\(([a-zA-Z_$][\w$]*)\)\{const ([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)=>this\.focused\.has\(\3\.id\)\?([a-zA-Z_$][\w$]*):1;/,
       (_, e, t, o, W8) =>
-        `takeChoice(${e}){const __p1=globalThis.__RO_MOD?.get?.().cardRarityMode==="plus1",${t}=${o}=>{const __b=this.focused.has(${o}.id)?${W8}:1;if(!__p1||!${o}||!${o}.upgrade)return __b;const __a=${o}.upgrade.aspect;return __a==="count"||__a==="targets"?__b*20:__b};`
+        `takeChoice(${e}){const __p1=(globalThis.__RO_MOD?.getEffectiveRarityMode?.()??globalThis.__RO_MOD?.get?.().cardRarityMode)==="plus1",${t}=${o}=>{const __b=this.focused.has(${o}.id)?${W8}:1;if(!__p1||!${o}||!${o}.upgrade)return __b;const __a=${o}.upgrade.aspect;return __a==="count"||__a==="targets"?__b*20:__b};`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 8. 自動選卡：同步對局實例給動態品質切換（+1 抽滿自動切金卡）
+  results.push(
+    applyReplace(
+      out,
+      "自動選卡：rollChoices 同步對局上下文",
+      /rollChoices\(\)\{const ([a-zA-Z_$][\w$]*)=this\.upgradeChoices\(\),/,
+      (_, e) => `rollChoices(){globalThis.__RO_MOD?.syncGame?.(this);const ${e}=this.upgradeChoices(),`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 9. 自動選卡：進局記錄角色並掛鉤 onLevelUp（自動選技能與詞條）
+  results.push(
+    applyReplace(
+      out,
+      "自動選卡：onLevelUp 掛鉤",
+      /([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)=!1;const ([a-zA-Z_$][\w$]*)=\{onLevelUp:([a-zA-Z_$][\w$]*)=>\{const ([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*);if\(\6\.autoPick\)\{queueMicrotask\(\(\)=>\{\7!==\6\|\|\6\.state!=="levelup"\|\|\6\.pendingLevelUps<=0\|\|\(\6\.choose\(([a-zA-Z_$][\w$]*)\(\6,\5\)\),\6\.state!=="levelup"&&([a-zA-Z_$][\w$]*)\(\)\)\}\);return\}/,
+      (_, Ht, a, Js, E, T, q, W, dE, Ts) =>
+        `${Ht}=${a},globalThis.__RO_MOD?.setRunChar?.(${a}),${Js}=!1;const ${E}={onLevelUp:${T}=>{const ${q}=${W};if(globalThis.__RO_MOD?.wantsAutoLevelUp?.(${q},${Ht})){queueMicrotask(()=>{${W}!==${q}||${q}.state!=="levelup"||${q}.pendingLevelUps<=0||globalThis.__RO_MOD.handleLevelUp(${q},${T},${Ht},()=>${Ts}())});return}if(${q}.autoPick){queueMicrotask(()=>{${W}!==${q}||${q}.state!=="levelup"||${q}.pendingLevelUps<=0||(${q}.choose(${dE}(${q},${T})),${q}.state!=="levelup"&&${Ts}())});return}`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 10. 自動選卡：onSkillDeity 掛鉤（自動給最優先已學技能領神祇）
+  results.push(
+    applyReplace(
+      out,
+      "自動選卡：onSkillDeity 掛鉤",
+      /onSkillDeity:([a-zA-Z_$][\w$]*)=>\{const ([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*);if\(wantsAutoDeity\(\2\)\)\{queueMicrotask\(\(\)=>\{if\(\3!==\2\|\|\2\.state!=="levelup"\|\|!\2\.needsSkillDeity\(\)\)return;const ([a-zA-Z_$][\w$]*)=pickSkillDeity\(\2,\2\.skillDeitySkills\(\)\);\4&&\(\2\.chooseSkillDeity\(\4\),\2\.state!=="levelup"&&([a-zA-Z_$][\w$]*)\(\)\)\}\);return\}/,
+      (_, T, q, W, N, Ts) =>
+        `onSkillDeity:${T}=>{const ${q}=${W};if(globalThis.__RO_MOD?.wantsAutoDeity?.(${q})){queueMicrotask(()=>{${W}!==${q}||${q}.state!=="levelup"||!${q}.needsSkillDeity()||globalThis.__RO_MOD.handleSkillDeity(${q},${T},()=>${Ts}())});return}if(wantsAutoDeity(${q})){queueMicrotask(()=>{if(${W}!==${q}||${q}.state!=="levelup"||!${q}.needsSkillDeity())return;const ${N}=pickSkillDeity(${q},${q}.skillDeitySkills());${N}&&(${q}.chooseSkillDeity(${N}),${q}.state!=="levelup"&&${Ts}())});return}`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 11. 自動選卡：onChest 掛鉤（寶箱 5 類自動選取與滿上限放逐）
+  results.push(
+    applyReplace(
+      out,
+      "自動選卡：onChest 掛鉤",
+      /onChest:\(([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)\)=>\{const ([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)=>\6\.filter\(([a-zA-Z_$][\w$]*)=>\{const ([a-zA-Z_$][\w$]*)=\3\.runItems\.slots\.get\(\7\.slot\);return!\8\|\|\8\.item===\7\.item\}\);if\(\3\.autoChest\)\{const \6=\5\(\1\);if\(\6\.length\)\{queueMicrotask\(\(\)=>\{\4!==\3\|\|\3\.state!=="levelup"\|\|\(\3\.chooseChest\(([a-zA-Z_$][\w$]*)\(\3,\6\)\),\3\.state!=="levelup"&&([a-zA-Z_$][\w$]*)\(\)\)\}\);return\}\}/,
+      (_, T, q, j, W, N, B, U, z, uE, Ts) =>
+        `onChest:(${T},${q})=>{const ${j}=${W},${N}=${B}=>${B}.filter(${U}=>{const ${z}=${j}.runItems.slots.get(${U}.slot);return!${z}||${z}.item===${U}.item});if(globalThis.__RO_MOD?.wantsAutoChest?.(${j})){queueMicrotask(()=>{${W}!==${j}||${j}.state!=="levelup"||globalThis.__RO_MOD.handleChest(${j},${T},()=>${Ts}())});return}if(${j}.autoChest){const ${B}=${N}(${T});if(${B}.length){queueMicrotask(()=>{${W}!==${j}||${j}.state!=="levelup"||(${j}.chooseChest(${uE}(${j},${B})),${j}.state!=="levelup"&&${Ts}())});return}}`
     )
   );
   out = results.at(-1).code;
@@ -222,14 +269,14 @@ function patchSoulLinkerBundle(code) {
   );
   out = results.at(-1).code;
 
-  // 3. 升級選卡品質控制（原版 / 保底紫卡 / 必出金卡 / 必定 +1）
+  // 3. 升級選卡品質控制（原版 / 保底紫卡 / 必出金卡 / 必定 +1，並支援自動選卡滿 +1 後自動切金卡）
   results.push(
     applyReplace(
       out,
       "升級選卡品質切換",
       /function ([a-zA-Z_$][\w$]*)\(\)\{return ([a-zA-Z_$][\w$]*)\(\)\}(?=function [a-zA-Z_$][\w$]*\(t,e,a=\1\(\))/,
       (_, fn, rollFn) =>
-        `function ${fn}(){const __q=globalThis.__RO_MOD?.get?.().cardRarityMode;return __q==="gold"?4:__q==="epic"?${rollFn}(3):__q==="plus1"?Math.min(3,${rollFn}()):${rollFn}()}`
+        `function ${fn}(){const __q=globalThis.__RO_MOD?.getEffectiveRarityMode?.()??globalThis.__RO_MOD?.get?.().cardRarityMode;return __q==="gold"?4:__q==="epic"?${rollFn}(3):__q==="plus1"?Math.min(3,${rollFn}()):${rollFn}()}`
     )
   );
   out = results.at(-1).code;
@@ -241,7 +288,7 @@ function patchSoulLinkerBundle(code) {
       "必定 +1：優先鎖定 count/targets 詞綴",
       /rollPart\(([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)=!1,([a-zA-Z_$][\w$]*)=1\/0,([a-zA-Z_$][\w$]*)=!1,([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)\)\{([\s\S]*?),([a-zA-Z_$][\w$]*)=this\.countLeft\(\),([a-zA-Z_$][\w$]*)=\9<=0\|\|\3&&\9<1\/0,([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)\.includes\(this\.id\),([a-zA-Z_$][\w$]*)=this\.upgradeAspects\(\)\.filter\(([^\n;]+?)\),([a-zA-Z_$][\w$]*)=\13\.length\+([a-zA-Z_$][\w$]*)\.length;if\(!\15\)return null;(if\(([a-zA-Z_$][\w$]*)\(\)\*\15<\16\.length\)\{[\s\S]*?\}\})const ([a-zA-Z_$][\w$]*)=\2&&\2\.aspect!=="effect"\?\{\.\.\.this\.up,\[\2\.aspect\]:this\.up\[\2\.aspect\]\+\2\.amount\}:this\.up,([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)\(\13,\19,\1,\4,this\.targetCardCap\(\)\);return \20\?\20\.aspect==="count"&&\9<1\/0\?\{\.\.\.\20,rarity:([a-zA-Z_$][\w$]*),amount:this\.countStep\}:\20\.aspect==="targets"&&\11\?\{\.\.\.\20,rarity:\22,amount:1\}:\20\.aspect==="count"&&this\.countStep!==1\?\{\.\.\.\20,amount:\20\.amount\*this\.countStep\}:\20:null\}/,
       (_, e, a, o, s, n, r, i, pre, d, c, u, Tw, m, mFilter, h, l, effBlock, Ha, p, f, DU, Cw) =>
-        `rollPart(${e},${a},${o}=!1,${s}=1/0,${n}=!1,${r},${i}){${pre},${d}=this.countLeft(),${c}=${d}<=0||${o}&&${d}<1/0,${u}=${Tw}.includes(this.id),${m}=this.upgradeAspects().filter(${mFilter}),${h}=${m}.length+${l}.length;if(!${h})return null;if(!${o}&&globalThis.__RO_MOD?.get?.().cardRarityMode==="plus1"){const __p=${a}&&${a}.aspect!=="effect"?{...this.up,[${a}.aspect]:this.up[${a}.aspect]+${a}.amount}:this.up,__tc=this.targetCardCap(),__fc=${m}.includes("count")?${DU}(["count"],__p,${e},${s},__tc):null,__ft=${m}.includes("targets")?${DU}(["targets"],__p,${e},${s},__tc):null,__rc=__fc?(${d}<1/0?Math.max(1,${d}):Math.max(1,10-(__p.count||0)/(this.countStep||1))):0,__rt=__ft?Math.max(1,(__tc!==null?Math.min(__tc,4):4)-(__p.targets||0)):0;if(__rc>0||__rt>0){const __f=__rc>0&&__rt>0?(${Ha}()*( __rc+__rt)<__rc?__fc:__ft):__rc>0?__fc:__ft;return __f.aspect==="count"&&${d}<1/0?{...__f,rarity:${Cw},amount:this.countStep}:__f.aspect==="targets"&&${u}?{...__f,rarity:${Cw},amount:1}:__f.aspect==="count"&&this.countStep!==1?{...__f,amount:__f.amount*this.countStep}:__f}}${effBlock}const ${p}=${a}&&${a}.aspect!=="effect"?{...this.up,[${a}.aspect]:this.up[${a}.aspect]+${a}.amount}:this.up,${f}=${DU}(${m},${p},${e},${s},this.targetCardCap());return ${f}?${f}.aspect==="count"&&${d}<1/0?{...${f},rarity:${Cw},amount:this.countStep}:${f}.aspect==="targets"&&${u}?{...${f},rarity:${Cw},amount:1}:${f}.aspect==="count"&&this.countStep!==1?{...${f},amount:${f}.amount*this.countStep}:${f}:null}`
+        `rollPart(${e},${a},${o}=!1,${s}=1/0,${n}=!1,${r},${i}){${pre},${d}=this.countLeft(),${c}=${d}<=0||${o}&&${d}<1/0,${u}=${Tw}.includes(this.id),${m}=this.upgradeAspects().filter(${mFilter}),${h}=${m}.length+${l}.length;if(!${h})return null;if(!${o}&&(globalThis.__RO_MOD?.getEffectiveRarityMode?.()??globalThis.__RO_MOD?.get?.().cardRarityMode)==="plus1"){const __p=${a}&&${a}.aspect!=="effect"?{...this.up,[${a}.aspect]:this.up[${a}.aspect]+${a}.amount}:this.up,__tc=this.targetCardCap(),__fc=${m}.includes("count")?${DU}(["count"],__p,${e},${s},__tc):null,__ft=${m}.includes("targets")?${DU}(["targets"],__p,${e},${s},__tc):null,__rc=__fc?(${d}<1/0?Math.max(1,${d}):Math.max(1,10-(__p.count||0)/(this.countStep||1))):0,__rt=__ft?Math.max(1,(__tc!==null?Math.min(__tc,4):4)-(__p.targets||0)):0;if(__rc>0||__rt>0){const __f=__rc>0&&__rt>0?(${Ha}()*( __rc+__rt)<__rc?__fc:__ft):__rc>0?__fc:__ft;return __f.aspect==="count"&&${d}<1/0?{...__f,rarity:${Cw},amount:this.countStep}:__f.aspect==="targets"&&${u}?{...__f,rarity:${Cw},amount:1}:__f.aspect==="count"&&this.countStep!==1?{...__f,amount:__f.amount*this.countStep}:__f}}${effBlock}const ${p}=${a}&&${a}.aspect!=="effect"?{...this.up,[${a}.aspect]:this.up[${a}.aspect]+${a}.amount}:this.up,${f}=${DU}(${m},${p},${e},${s},this.targetCardCap());return ${f}?${f}.aspect==="count"&&${d}<1/0?{...${f},rarity:${Cw},amount:this.countStep}:${f}.aspect==="targets"&&${u}?{...${f},rarity:${Cw},amount:1}:${f}.aspect==="count"&&this.countStep!==1?{...${f},amount:${f}.amount*this.countStep}:${f}:null}`
     )
   );
   out = results.at(-1).code;
