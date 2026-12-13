@@ -179,6 +179,18 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
+  // 7. 必定 +1 模式：身上尚缺 +1（count / targets）的技能給予高權重優先抽出
+  results.push(
+    applyReplace(
+      out,
+      "必定 +1：缺 +1 技能高權重優先",
+      /takeChoice\(([a-zA-Z_$][\w$]*)\)\{const ([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)=>this\.focused\.has\(\3\.id\)\?([a-zA-Z_$][\w$]*):1;/,
+      (_, e, t, o, W8) =>
+        `takeChoice(${e}){const __p1=globalThis.__RO_MOD?.get?.().cardRarityMode==="plus1",${t}=${o}=>{const __b=this.focused.has(${o}.id)?${W8}:1;if(!__p1||!${o}||!${o}.upgrade)return __b;const __a=${o}.upgrade.aspect;return __a==="count"||__a==="targets"?__b*20:__b};`
+    )
+  );
+  out = results.at(-1).code;
+
   return { code: out, okCount: results.filter((r) => r.ok).length, total: results.length };
 }
 
@@ -210,19 +222,31 @@ function patchSoulLinkerBundle(code) {
   );
   out = results.at(-1).code;
 
-  // 3. 升級選卡品質控制（原版 / 保底紫卡 / 必出金卡）
+  // 3. 升級選卡品質控制（原版 / 保底紫卡 / 必出金卡 / 必定 +1）
   results.push(
     applyReplace(
       out,
       "升級選卡品質切換",
       /function ([a-zA-Z_$][\w$]*)\(\)\{return ([a-zA-Z_$][\w$]*)\(\)\}(?=function [a-zA-Z_$][\w$]*\(t,e,a=\1\(\))/,
       (_, fn, rollFn) =>
-        `function ${fn}(){const __q=globalThis.__RO_MOD?.get?.().cardRarityMode;return __q==="gold"?4:__q==="epic"?${rollFn}(3):${rollFn}()}`
+        `function ${fn}(){const __q=globalThis.__RO_MOD?.get?.().cardRarityMode;return __q==="gold"?4:__q==="epic"?${rollFn}(3):__q==="plus1"?Math.min(3,${rollFn}()):${rollFn}()}`
     )
   );
   out = results.at(-1).code;
 
-  // 4. 寶箱必出金卡開關（rollSlot）
+  // 4. 必定 +1 模式：rollPart 優先鎖定尚未滿上限的 count / targets（兩者同時存在時依剩餘次數加權）
+  results.push(
+    applyReplace(
+      out,
+      "必定 +1：優先鎖定 count/targets 詞綴",
+      /rollPart\(([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)=!1,([a-zA-Z_$][\w$]*)=1\/0,([a-zA-Z_$][\w$]*)=!1,([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)\)\{([\s\S]*?),([a-zA-Z_$][\w$]*)=this\.countLeft\(\),([a-zA-Z_$][\w$]*)=\9<=0\|\|\3&&\9<1\/0,([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)\.includes\(this\.id\),([a-zA-Z_$][\w$]*)=this\.upgradeAspects\(\)\.filter\(([^\n;]+?)\),([a-zA-Z_$][\w$]*)=\13\.length\+([a-zA-Z_$][\w$]*)\.length;if\(!\15\)return null;(if\(([a-zA-Z_$][\w$]*)\(\)\*\15<\16\.length\)\{[\s\S]*?\}\})const ([a-zA-Z_$][\w$]*)=\2&&\2\.aspect!=="effect"\?\{\.\.\.this\.up,\[\2\.aspect\]:this\.up\[\2\.aspect\]\+\2\.amount\}:this\.up,([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)\(\13,\19,\1,\4,this\.targetCardCap\(\)\);return \20\?\20\.aspect==="count"&&\9<1\/0\?\{\.\.\.\20,rarity:([a-zA-Z_$][\w$]*),amount:this\.countStep\}:\20\.aspect==="targets"&&\11\?\{\.\.\.\20,rarity:\22,amount:1\}:\20\.aspect==="count"&&this\.countStep!==1\?\{\.\.\.\20,amount:\20\.amount\*this\.countStep\}:\20:null\}/,
+      (_, e, a, o, s, n, r, i, pre, d, c, u, Tw, m, mFilter, h, l, effBlock, Ha, p, f, DU, Cw) =>
+        `rollPart(${e},${a},${o}=!1,${s}=1/0,${n}=!1,${r},${i}){${pre},${d}=this.countLeft(),${c}=${d}<=0||${o}&&${d}<1/0,${u}=${Tw}.includes(this.id),${m}=this.upgradeAspects().filter(${mFilter}),${h}=${m}.length+${l}.length;if(!${h})return null;if(!${o}&&globalThis.__RO_MOD?.get?.().cardRarityMode==="plus1"){const __p=${a}&&${a}.aspect!=="effect"?{...this.up,[${a}.aspect]:this.up[${a}.aspect]+${a}.amount}:this.up,__tc=this.targetCardCap(),__fc=${m}.includes("count")?${DU}(["count"],__p,${e},${s},__tc):null,__ft=${m}.includes("targets")?${DU}(["targets"],__p,${e},${s},__tc):null,__rc=__fc?(${d}<1/0?Math.max(1,${d}):Math.max(1,10-(__p.count||0)/(this.countStep||1))):0,__rt=__ft?Math.max(1,(__tc!==null?Math.min(__tc,4):4)-(__p.targets||0)):0;if(__rc>0||__rt>0){const __f=__rc>0&&__rt>0?(${Ha}()*( __rc+__rt)<__rc?__fc:__ft):__rc>0?__fc:__ft;return __f.aspect==="count"&&${d}<1/0?{...__f,rarity:${Cw},amount:this.countStep}:__f.aspect==="targets"&&${u}?{...__f,rarity:${Cw},amount:1}:__f.aspect==="count"&&this.countStep!==1?{...__f,amount:__f.amount*this.countStep}:__f}}${effBlock}const ${p}=${a}&&${a}.aspect!=="effect"?{...this.up,[${a}.aspect]:this.up[${a}.aspect]+${a}.amount}:this.up,${f}=${DU}(${m},${p},${e},${s},this.targetCardCap());return ${f}?${f}.aspect==="count"&&${d}<1/0?{...${f},rarity:${Cw},amount:this.countStep}:${f}.aspect==="targets"&&${u}?{...${f},rarity:${Cw},amount:1}:${f}.aspect==="count"&&this.countStep!==1?{...${f},amount:${f}.amount*this.countStep}:${f}:null}`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 5. 寶箱必出金卡開關（rollSlot）
   results.push(
     applyReplace(
       out,

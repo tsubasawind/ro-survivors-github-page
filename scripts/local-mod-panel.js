@@ -92,7 +92,7 @@
     try {
       const raw = JSON.parse(localStorage.getItem(MOD_KEY) || "null");
       if (!raw || typeof raw !== "object") return { ...DEFAULT_CFG };
-      const mode = raw.cardRarityMode === "epic" || raw.cardRarityMode === "gold" ? raw.cardRarityMode : "normal";
+      const mode = raw.cardRarityMode === "epic" || raw.cardRarityMode === "gold" || raw.cardRarityMode === "plus1" ? raw.cardRarityMode : "normal";
       return {
         infReroll: !!raw.infReroll,
         cardRarityMode: mode,
@@ -657,6 +657,7 @@
       ["normal", "原版"],
       ["epic", "保底紫卡"],
       ["gold", "必出金卡"],
+      ["plus1", "必定 +1"],
     ];
     return `
       <div class="rm-group">
@@ -668,7 +669,7 @@
             ${rarityModes.map(([id, label]) => `<button type="button" class="rm-btn xs ${mode === id ? "" : "sub"}" data-rarity-mode="${id}">${label}</button>`).join("")}
           </div>
         </div>
-        <div class="rm-muted">提示：前期可先用「原版」或「保底紫卡」抽滿 +1 次數，再切「必出金卡」衝雙詞綴。</div>
+        <div class="rm-muted">提示：前期可先開「必定 +1」優先把身上各技能的 +1 投射物／目標／數量抽滿（同武器同時有兩種 +1 會依剩餘次數輪流加權，按單張 Reroll 可直接切換），抽滿後再切「必出金卡」衝雙詞綴。</div>
         <label class="rm-chk"><input type="checkbox" data-cfg-chk="chestGold" ${cfg.chestGold ? "checked" : ""}>寶箱必出金卡（開啟後局內寶箱全部出金卡品質）</label>
         <label class="rm-chk"><input type="checkbox" data-cfg-chk="unlockAllStages" ${cfg.unlockAllStages ? "checked" : ""}>無視關卡門檻（所有關卡無視戰力、Job 等級與前置限制）</label>
       </div>
