@@ -210,7 +210,16 @@
   let runChar = null;
   let activeGame = null;
   let expandedAutoSkill = "";
+  let cachedPlanCharId = "";
+  let cachedPlanObj = null;
+  let cachedEffectiveMode = null;
   const skillAspectsCache = new Map();
+
+  function invalidateAutoCache() {
+    cachedPlanCharId = "";
+    cachedPlanObj = null;
+    cachedEffectiveMode = null;
+  }
 
   // ---------- 自動選卡方案存取與角色技能／寶箱讀取 ----------
   function loadAutoStore() {
@@ -225,6 +234,7 @@
     try {
       localStorage.setItem(AUTO_KEY, JSON.stringify(store));
     } catch {}
+    invalidateAutoCache();
   }
 
   function defaultChestPlan() {
@@ -451,11 +461,27 @@
   function getActiveRunPlan(chOverride) {
     const ch = chOverride || runChar || activeChar;
     if (!ch || !ch.id) return null;
-    return getCharAutoPlan(ch);
+    if (cachedPlanObj && cachedPlanCharId === ch.id) return cachedPlanObj;
+    cachedPlanCharId = ch.id;
+    cachedPlanObj = getCharAutoPlan(ch);
+    return cachedPlanObj;
+  }
+
+  function getFreshSkillIdSet(q) {
+    const set = new Set();
+    if (q && typeof q.freshChoices === "function") {
+      try {
+        for (const c of q.freshChoices()) {
+          if (c && c.id) set.add(c.id);
+        }
+      } catch {}
+    }
+    return set;
   }
 
   function isWeaponMissingPlus1(w, skillCfg, q) {
     if (!w || !skillCfg) return false;
+    if (q && typeof q.coldClone === "function" && q.coldClone(w.id)) return false;
     const legal = typeof w.upgradeAspects === "function" ? w.upgradeAspects() : [];
     const banned = q && q.upBanned && typeof q.upBanned.get === "function" ? q.upBanned.get(w.id) : null;
     const up = w.up || {};
@@ -471,22 +497,22 @@
     return false;
   }
 
-  function areCheckedPlus1Done(q, plan) {
+  function areCheckedPlus1Done(q, plan, freshIds) {
     if (!q || !plan) return false;
     const bridge = globalThis.__RO_MOD_BRIDGE;
     const catIds = new Set((plan._catalog && plan._catalog.items ? plan._catalog.items : []).map((i) => i.id));
     const enabled = plan.skills.filter((s) => s.enabled && (!catIds.size || catIds.has(s.id)));
     if (!enabled.length) return false;
     const learnedWeapons = new Map((q.weapons || []).map((w) => [w.id, w]));
-    const slotsFull = Array.isArray(q.slots) && typeof q.maxSkills === "number" && q.slots.length >= q.maxSkills;
+    const availFresh = freshIds || getFreshSkillIdSet(q);
     for (const s of enabled) {
       if (q.banished && q.banished.has(s.id)) continue;
       const def = bridge && bridge.skills ? bridge.skills[s.id] : null;
       if (def && def.kind === "passive") continue;
       const w = learnedWeapons.get(s.id);
       if (!w) {
-        // 仍有已勾選的主動技尚未學到且技能格未滿，先不要切金卡
-        if (!slotsFull && !(bridge && typeof bridge.isBasic === "function" && bridge.isBasic(s.id))) return false;
+        // 只針對「真的還存在於遊戲可抽新技能池中」的已勾選主動技保留 plus1，避免因屬性附加替換或滿格造成誤判
+        if (availFresh.has(s.id)) return false;
         continue;
       }
       if (isWeaponMissingPlus1(w, s, q)) return false;
@@ -494,12 +520,18 @@
     return true;
   }
 
-  function getEffectiveRarityMode() {
+  function computeEffectiveRarityMode() {
     const plan = getActiveRunPlan();
-    if (plan && plan.enabled && plan.autoSwitchGold && activeGame) {
+    if (plan && plan.enabled && plan.autoSwitchGold && activeGame && !activeGame.endless) {
       return areCheckedPlus1Done(activeGame, plan) ? "gold" : "plus1";
     }
     return cfg.cardRarityMode || "normal";
+  }
+
+  function getEffectiveRarityMode() {
+    if (cachedEffectiveMode !== null) return cachedEffectiveMode;
+    cachedEffectiveMode = computeEffectiveRarityMode();
+    return cachedEffectiveMode;
   }
 
   function scoreLevelCard(card, q, plan) {
@@ -584,34 +616,36 @@
     }
 
     const canReroll = !!(plan.autoReroll && cfg.infReroll);
-    const plus1Pending = plan.autoSwitchGold ? !areCheckedPlus1Done(q, plan) : false;
-    const slotsOpen = Array.isArray(q.slots) && typeof q.maxSkills === "number" && q.slots.length < q.maxSkills;
+    const freshIds = getFreshSkillIdSet(q);
+    const plus1Pending = plan.autoSwitchGold ? !areCheckedPlus1Done(q, plan, freshIds) : false;
     const enabledList = plan.skills.filter((s) => s.enabled);
-    const hasUnlearnedChecked = enabledList.some((s) => {
-      if (q.banished && q.banished.has(s.id)) return false;
-      const lv = typeof q.skillLevel === "function" ? q.skillLevel(s.id) : 0;
-      if (lv > 0) return false;
-      const def = globalThis.__RO_MOD_BRIDGE?.skills?.[s.id];
-      if (def && def.kind === "passive") return slotsOpen;
-      return slotsOpen;
-    });
+    const hasUnlearnedChecked = enabledList.some((s) => freshIds.has(s.id));
 
-    // 若 autoSwitchGold 剛在上一級達標而本次 hand 仍是非金卡，先用 rerollDeck 刷新一手
-    const wantGold = getEffectiveRarityMode() === "gold";
+    // 重新同步當下品質模式（只算 1 次並快取，供本次重抽共用）
+    cachedEffectiveMode = plan.autoSwitchGold && !q.endless ? (plus1Pending ? "plus1" : "gold") : (cfg.cardRarityMode || "normal");
+    const wantGold = cachedEffectiveMode === "gold";
     let { best, bestScore } = pickBestCard(hand, q, plan);
 
     if (canReroll && typeof q.rerollDeck === "function") {
-      const MAX_TRIES = 15;
+      const MAX_TRIES = 6;
+      let stagnant = 0;
       for (let tries = 0; tries < MAX_TRIES; tries++) {
-        const needNew = hasUnlearnedChecked && bestScore < 1000000 && tries < 8;
+        const needNew = hasUnlearnedChecked && bestScore < 1000000 && tries < 5;
         const needPlus1 = plus1Pending && !hasUnlearnedChecked && bestScore < 500000;
         const needChecked = bestScore < 0;
-        const needGoldRefresh = wantGold && !best.isNew && best.id !== "potion" && (best.rarity || 0) < 4 && tries < 3;
+        const needGoldRefresh = wantGold && !best.isNew && best.id !== "potion" && (best.rarity || 0) < 4 && tries < 2;
         if (!needNew && !needPlus1 && !needChecked && !needGoldRefresh) break;
+        const prevScore = bestScore;
         const next = q.rerollDeck(hand);
         if (!Array.isArray(next) || !next.length) break;
         hand = next;
         ({ best, bestScore } = pickBestCard(hand, q, plan));
+        if (bestScore <= prevScore) {
+          stagnant++;
+          if (stagnant >= 2 && bestScore >= 0) break;
+        } else {
+          stagnant = 0;
+        }
       }
       // 若選中的卡片正好是同時支援 targets & count 的武器（如弓），且玩家偏好其中一項，單張 reroll 試著切到最優先那項
       if (best && !best.isNew && best.upgrade && !best.upgrade.parts && typeof q.rerollCard === "function") {
@@ -630,6 +664,7 @@
     }
 
     q.choose(best || hand[0]);
+    cachedEffectiveMode = null;
     if (q.state !== "levelup" && typeof onDone === "function") onDone();
   }
 
@@ -754,8 +789,8 @@
       const goalState = getChestGoalState(q, plan);
       const canReroll = !!(plan.autoReroll && cfg.infReroll && typeof q.rerollChest === "function");
       if (canReroll && goalState.hasUnfilled) {
-        for (let tries = 0; tries < 15; tries++) {
-          const wantCollect = goalState.hasUncollected && bestScore < 20000 && tries < 10;
+        for (let tries = 0; tries < 10; tries++) {
+          const wantCollect = goalState.hasUncollected && bestScore < 20000 && tries < 6;
           const wantAnyGoal = bestScore < 1000;
           if (!wantCollect && !wantAnyGoal) break;
           const next = q.rerollChest(hand);
@@ -787,16 +822,23 @@
 
   const api = {
     get: () => cfg,
-    set: (patch) => saveCfg({ ...cfg, ...patch }),
+    set: (patch) => {
+      cachedEffectiveMode = null;
+      return saveCfg({ ...cfg, ...patch });
+    },
     setActiveChar: (ch) => {
       activeChar = ch && typeof ch === "object" ? ch : null;
     },
     setRunChar: (ch) => {
       runChar = ch && typeof ch === "object" ? ch : null;
       if (runChar) activeChar = runChar;
+      invalidateAutoCache();
     },
     syncGame: (g) => {
-      if (g && typeof g === "object") activeGame = g;
+      if (g && typeof g === "object") {
+        activeGame = g;
+        cachedEffectiveMode = computeEffectiveRarityMode();
+      }
     },
     getEffectiveRarityMode: () => getEffectiveRarityMode(),
     wantsAutoLevelUp: (q, ch) => {
