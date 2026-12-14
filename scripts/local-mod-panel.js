@@ -1396,7 +1396,7 @@
         </div>
         <div class="rm-row">
           <label>Base 等級 <input type="number" id="rm-ch-lv" min="1" max="99" value="${ch.level ?? 1}"></label>
-          <label>Job 等級 <input type="number" id="rm-ch-jlv" min="1" max="70" value="${ch.jobLevel ?? 1}"></label>
+          <label>Job 等級 <input type="number" id="rm-ch-jlv" min="1" max="100" value="${ch.jobLevel ?? 1}"></label>
         </div>
         <div class="rm-row">
           <label>額外素質點數 <input type="number" id="rm-ch-bstat" min="0" max="99999" value="${bonusStat}"></label>
@@ -2013,7 +2013,7 @@
       snapshotBeforeEdit();
       const ch = chars[idx];
       const nextLv = Math.floor(clampNum(panelEl.querySelector("#rm-ch-lv").value, 1, 99, ch.level ?? 1));
-      const nextJlv = Math.floor(clampNum(panelEl.querySelector("#rm-ch-jlv").value, 1, 70, ch.jobLevel ?? 1));
+      const nextJlv = Math.floor(clampNum(panelEl.querySelector("#rm-ch-jlv").value, 1, 100, ch.jobLevel ?? 1));
       let nextBStat = Math.floor(clampNum(panelEl.querySelector("#rm-ch-bstat").value, 0, 99999, 0));
       const nextBTalent = Math.floor(clampNum(panelEl.querySelector("#rm-ch-btalent").value, 0, 9999, 0));
       const nextStats = { ...(ch.stats || {}) };
