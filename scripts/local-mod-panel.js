@@ -69,6 +69,16 @@
   ];
   const AFFIX_BY_STAT = Object.fromEntries(AFFIX_META.map((a) => [a.stat, a]));
   const JEWEL_COLOR_LABELS = { g: "綠 (全部位六維)", r: "紅 (武器/盾 技能傷)", y: "黃 (飾品 技能強化)", o: "橘 (頭飾 輸出)", b: "藍 (防具/披肩/鞋 防禦)" };
+  const CARD_SLOT_META = [
+    { id: "weapon",    label: "武器" },
+    { id: "shield",    label: "盾牌" },
+    { id: "armor",     label: "盔甲" },
+    { id: "headgear",  label: "頭飾" },
+    { id: "garment",   label: "披肩" },
+    { id: "shoes",     label: "鞋子" },
+    { id: "accessory", label: "飾品" },
+  ];
+  const CARD_SLOT_LABEL = Object.fromEntries(CARD_SLOT_META.map((s) => [s.id, s.label]));
   const ASPECT_DEFAULT_ORDER = ["targets", "count", "area", "duration", "pierce", "effect", "speed", "reach", "cd", "dmg"];
   const ASPECT_META = {
     targets:  { label: "+1 目標",       capped: true },
@@ -876,7 +886,9 @@
   let gearJewelSearch = "";
   let gearJewelAllColors = false;
   let cardSearch = "";
+  let cardSlotFilter = "weapon";
   let onlyOwnedCards = false;
+  const pendingCardEdits = new Map();
   let jewelSearch = "";
   let jewelColorFilter = "all";
   let onlyOwnedJewels = false;
@@ -1438,11 +1450,21 @@
     const acc = readJson(ACCOUNT_KEY, { kafra: 0, dust: 0, materials: {}, cards: {}, jewels: {}, inventory: [], unlocks: [] });
     const mats = acc.materials || {};
     const cards = getCardEntries();
+    const cardSlotCounts = { all: cards.length, other: 0 };
+    for (const s of CARD_SLOT_META) cardSlotCounts[s.id] = 0;
+    for (const c of cards) {
+      const k = CARD_SLOT_LABEL[c.compound] ? c.compound : "other";
+      cardSlotCounts[k] = (cardSlotCounts[k] || 0) + 1;
+    }
     const q = cardSearch.trim().toLowerCase();
     const filtered = cards.filter((c) => {
-      if (onlyOwnedCards && !(c.count > 0)) return false;
+      const slotKey = CARD_SLOT_LABEL[c.compound] ? c.compound : "other";
+      if (cardSlotFilter !== "all" && slotKey !== cardSlotFilter) return false;
+      const curCount = pendingCardEdits.has(c.id) ? pendingCardEdits.get(c.id) : c.count;
+      if (onlyOwnedCards && !(curCount > 0)) return false;
       if (!q) return true;
-      return String(c.id).includes(q) || c.name.toLowerCase().includes(q) || c.compound.toLowerCase().includes(q);
+      const slotZh = CARD_SLOT_LABEL[c.compound] || c.compound || "";
+      return String(c.id).includes(q) || c.name.toLowerCase().includes(q) || c.compound.toLowerCase().includes(q) || slotZh.includes(q);
     });
     const jewels = getJewelInventoryEntries();
     const jq = jewelSearch.trim().toLowerCase();
@@ -1518,21 +1540,32 @@
       </div>
       <div class="rm-group">
         <div class="rm-row">
-          <span class="rm-sec">卡片庫存（共 ${cards.length} 種）</span>
+          <span class="rm-sec">卡片庫存（共 ${cards.length} 種，目前篩選 ${filtered.length} 種）</span>
           <div class="rm-row" style="gap:4px">
             <button type="button" class="rm-btn xs sub" id="rm-card-all1">全部卡片各 +1</button>
           </div>
+        </div>
+        <div class="rm-row" style="gap:4px;justify-content:flex-start">
+          ${[
+            ...CARD_SLOT_META.map((s) => ({ id: s.id, label: `${s.label} (${cardSlotCounts[s.id] || 0})` })),
+            ...(cardSlotCounts.other > 0 ? [{ id: "other", label: `其他 (${cardSlotCounts.other})` }] : []),
+            { id: "all", label: `全部 (${cardSlotCounts.all})` },
+          ].map((s) => `<button type="button" class="rm-btn xs ${cardSlotFilter === s.id ? "" : "sub"}" data-card-slot="${s.id}">${esc(s.label)}</button>`).join("")}
         </div>
         <div class="rm-row">
           <input type="text" id="rm-card-search" placeholder="搜尋卡名 / 部位 / ID..." value="${esc(cardSearch)}" style="flex:1">
           <label class="rm-chk" style="font-weight:400"><input type="checkbox" id="rm-card-owned" ${onlyOwnedCards ? "checked" : ""}>只看已擁有</label>
         </div>
         <div class="rm-list">
-          ${filtered.slice(0, 120).map((c) => `<div class="rm-item">
-            <span>${esc(c.name)} <span class="rm-muted">#${c.id}${c.compound ? " · " + esc(c.compound) : ""}</span></span>
-            <input type="number" data-card-id="${c.id}" min="0" max="9999" value="${c.count}" style="width:74px">
-          </div>`).join("") || `<div class="rm-muted">找不到符合條件的卡片。</div>`}
-          ${filtered.length > 120 ? `<div class="rm-muted">僅顯示前 120 筆，請輸入關鍵字縮小範圍。</div>` : ""}
+          ${filtered.slice(0, 300).map((c) => {
+            const val = pendingCardEdits.has(c.id) ? pendingCardEdits.get(c.id) : c.count;
+            const slotLabel = CARD_SLOT_LABEL[c.compound] || c.compound || "";
+            return `<div class="rm-item">
+              <span>${esc(c.name)} <span class="rm-muted">#${c.id}${slotLabel ? " · " + esc(slotLabel) : ""}</span></span>
+              <input type="number" data-card-id="${c.id}" min="0" max="9999" value="${val}" style="width:74px">
+            </div>`;
+          }).join("") || `<div class="rm-muted">找不到符合條件的卡片。</div>`}
+          ${filtered.length > 300 ? `<div class="rm-muted">僅顯示前 300 筆，請選裝備部位或輸入關鍵字縮小範圍。</div>` : ""}
         </div>
       </div>
       <div class="rm-row">
@@ -2035,6 +2068,19 @@
         i.value = "99";
       });
     });
+    panelEl.querySelectorAll("[data-card-slot]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        cardSlotFilter = btn.dataset.cardSlot;
+        renderPanel();
+      });
+    });
+    panelEl.querySelectorAll("[data-card-id]").forEach((inp) => {
+      inp.addEventListener("change", () => {
+        const cid = Number(inp.dataset.cardId);
+        const v = Math.floor(clampNum(inp.value, 0, 9999, 0));
+        pendingCardEdits.set(cid, v);
+      });
+    });
     panelEl.querySelector("#rm-card-search")?.addEventListener("input", (e) => {
       cardSearch = e.target.value;
       const pos = e.target.selectionStart;
@@ -2114,11 +2160,16 @@
         else delete acc.jewels[i.dataset.jewelKey];
       });
       acc.cards = { ...(acc.cards || {}) };
+      for (const [cid, v] of pendingCardEdits.entries()) {
+        if (v > 0) acc.cards[cid] = v;
+        else delete acc.cards[cid];
+      }
       panelEl.querySelectorAll("[data-card-id]").forEach((i) => {
         const v = Math.floor(clampNum(i.value, 0, 9999, 0));
         if (v > 0) acc.cards[i.dataset.cardId] = v;
         else delete acc.cards[i.dataset.cardId];
       });
+      pendingCardEdits.clear();
       localStorage.setItem(ACCOUNT_KEY, JSON.stringify(acc));
       setStatus("已儲存帳號資源、寶石與卡片，重新整理中…");
       setTimeout(() => location.reload(), 400);
