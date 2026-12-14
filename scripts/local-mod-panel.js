@@ -302,7 +302,30 @@
         if (tdef && lv > 0 && jobs.includes(tdef.job) && tdef.learn) learned.push(tdef.learn);
       }
     }
-    const basicId = typeof bridge.basicForWtype === "function" ? bridge.basicForWtype(wtype || void 0) : "";
+    let isInfused = false;
+    if (ld && typeof ld.applyStats === "function") {
+      try {
+        const probe = { infuse: 0, ext: {}, str: 1, agi: 1, vit: 1, int: 1, dex: 1, luk: 1, atk: 0, matk: 0, def: 0, hit: {} };
+        ld.applyStats(probe);
+        if (probe.infuse) isInfused = true;
+      } catch {}
+    }
+    if (!isInfused && ch.talents && bridge.talents) {
+      const jobs = typeof bridge.jobChain === "function" ? bridge.jobChain(effJob) : [effJob];
+      for (const [tid, lv] of Object.entries(ch.talents)) {
+        const tdef = bridge.talents[tid];
+        if (!tdef || !(lv > 0) || !jobs.includes(tdef.job) || typeof tdef.stat !== "function") continue;
+        try {
+          const probe = { infuse: 0, ext: {} };
+          tdef.stat(probe, lv);
+          if (probe.infuse) { isInfused = true; break; }
+        } catch {}
+      }
+    }
+    const rawBasicId = typeof bridge.basicForWtype === "function" ? bridge.basicForWtype(wtype || void 0) : "";
+    const rawBasicDef = rawBasicId && bridge.skills ? bridge.skills[rawBasicId] : null;
+    const isMeleeBasic = !!(rawBasicDef && Array.isArray(rawBasicDef.tags) && rawBasicDef.tags.includes("melee"));
+    const basicId = isInfused ? (isMeleeBasic ? "atk_infused_melee" : "atk_infused") : rawBasicId;
     const seen = new Set();
     const items = [];
     const pushSkill = (id, isBasic) => {
@@ -326,6 +349,9 @@
     if (basicId) pushSkill(basicId, true);
     if (ld && Array.isArray(ld.starts)) {
       for (const st of ld.starts) if (st && st.skill) pushSkill(st.skill, false);
+    }
+    if (ld && Array.isArray(ld.advancedSkills)) {
+      for (const sid of ld.advancedSkills) pushSkill(sid, false);
     }
     if (typeof bridge.classSkills === "function") {
       try {
