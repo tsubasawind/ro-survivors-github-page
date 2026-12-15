@@ -238,6 +238,53 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
+  // 12. 戰鬥即時倍率：傷害倍率（damageMultiplier）
+  results.push(
+    applyReplace(
+      out,
+      "即時金手指：傷害倍率",
+      /damageMultiplier\(\)\{let ([a-zA-Z_$][\w$]*)=this\.stats\.damageMult\*\(1\+this\.buffValue\("damage"\)\)/,
+      (_, e) =>
+        `damageMultiplier(){let ${e}=this.stats.damageMult*(globalThis.__RO_MOD?.get?.().dmgMult??1)*(1+this.buffValue("damage"))`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 13. 戰鬥即時倍率：防禦倍率（hurtPlayer 承受傷害除以防禦倍率，最低扣 1）
+  results.push(
+    applyReplace(
+      out,
+      "即時金手指：防禦倍率",
+      /if \(s\) return Math\.round\(e \* taken\);\s*const mitigated = \(e - this\.stats\.armor - this\.buffValue\("armor"\)\) \* \(1 - y\) \* \(1 - ([a-zA-Z_$][\w$]*)\(this\.stats\.def\)\);\s*return Math\.max\(1, Math\.round\(mitigated \* taken\)\);/,
+      (_, Jr) =>
+        `const __dm=Math.max(.1,globalThis.__RO_MOD?.get?.().defMult??1);if (s) return e<=0?0:Math.max(1,Math.round(e * taken / __dm));const mitigated = (e - this.stats.armor - this.buffValue("armor")) * (1 - y) * (1 - ${Jr}(this.stats.def));return Math.max(1, Math.round(mitigated * taken / __dm));`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 14. 戰鬥即時倍率：血量倍率（recomputeStats 與 startStats 同步套用，並註冊對局實例即時重算）
+  results.push(
+    applyReplace(
+      out,
+      "即時金手指：血量倍率（recomputeStats）",
+      /recomputeStats\(\)\{([\s\S]*?)([a-zA-Z_$][\w$]*)\.maxHp=Math\.max\(30,Math\.round\(\2\.maxHp\)\),/,
+      (_, body, t) =>
+        `recomputeStats(){globalThis.__RO_MOD?.bindGame?.(this);${body}${t}.maxHp=Math.max(30,Math.round(${t}.maxHp*(globalThis.__RO_MOD?.get?.().hpMult??1))),`
+    )
+  );
+  out = results.at(-1).code;
+
+  results.push(
+    applyReplace(
+      out,
+      "即時金手指：血量倍率（startStats）",
+      /startStats\(\)\{([\s\S]*?)([a-zA-Z_$][\w$]*)\.maxHp=Math\.max\(30,Math\.round\(\2\.maxHp\)\),\2\}/,
+      (_, body, e) =>
+        `startStats(){${body}${e}.maxHp=Math.max(30,Math.round(${e}.maxHp*(globalThis.__RO_MOD?.get?.().hpMult??1))),${e}}`
+    )
+  );
+  out = results.at(-1).code;
+
   return { code: out, okCount: results.filter((r) => r.ok).length, total: results.length };
 }
 

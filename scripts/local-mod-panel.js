@@ -121,6 +121,9 @@
     infReroll: false,
     cardRarityMode: "normal",
     chestGold: false,
+    dmgMult: 1,
+    defMult: 1,
+    hpMult: 1,
     baseExpMult: 1,
     jobExpMult: 1,
     gearDropMult: 1,
@@ -145,6 +148,9 @@
         infReroll: !!raw.infReroll,
         cardRarityMode: mode,
         chestGold: !!raw.chestGold,
+        dmgMult: clampNum(raw.dmgMult, 0.1, 1000, 1),
+        defMult: clampNum(raw.defMult, 0.1, 1000, 1),
+        hpMult: clampNum(raw.hpMult, 0.1, 1000, 1),
         baseExpMult: clampNum(raw.baseExpMult, 0.1, 1000, 1),
         jobExpMult: clampNum(raw.jobExpMult, 0.1, 1000, 1),
         gearDropMult: clampNum(raw.gearDropMult, 0.1, 1000, 1),
@@ -824,7 +830,11 @@
     get: () => cfg,
     set: (patch) => {
       cachedEffectiveMode = null;
-      return saveCfg({ ...cfg, ...patch });
+      const next = saveCfg({ ...cfg, ...patch });
+      if (patch && Object.prototype.hasOwnProperty.call(patch, "hpMult") && activeGame && typeof activeGame.recomputeStats === "function") {
+        try { activeGame.recomputeStats(); } catch {}
+      }
+      return next;
     },
     setActiveChar: (ch) => {
       activeChar = ch && typeof ch === "object" ? ch : null;
@@ -833,6 +843,9 @@
       runChar = ch && typeof ch === "object" ? ch : null;
       if (runChar) activeChar = runChar;
       invalidateAutoCache();
+    },
+    bindGame: (g) => {
+      if (g && typeof g === "object") activeGame = g;
     },
     syncGame: (g) => {
       if (g && typeof g === "object") {
@@ -1421,6 +1434,13 @@
         <label class="rm-chk"><input type="checkbox" data-cfg-chk="unlockAllStages" ${cfg.unlockAllStages ? "checked" : ""}>無視關卡門檻（所有關卡無視戰力、Job 等級與前置限制）</label>
       </div>
       <div class="rm-group">
+        <div class="rm-sec">戰鬥屬性倍率（即時生效，戰鬥中可隨時調整）</div>
+        ${renderMultRow("dmgMult", "傷害倍率", [1, 2, 5, 10, 50])}
+        ${renderMultRow("defMult", "防禦倍率", [1, 2, 5, 10, 50])}
+        ${renderMultRow("hpMult", "血量倍率", [1, 2, 5, 10, 50])}
+        <div class="rm-muted">說明：傷害倍率直接放大輸出；防禦倍率使實際承受傷害 ÷ 倍率（最低扣 1 滴血）；血量倍率等比放大最大 HP 並於場內即時更新血條。</div>
+      </div>
+      <div class="rm-group">
         <div class="rm-sec">經驗與掉寶倍率（外部角色 Base / Job 經驗，非場內升級經驗）</div>
         ${renderMultRow("baseExpMult", "Base 經驗倍率", [1, 2, 5, 10, 50])}
         ${renderMultRow("jobExpMult", "Job 經驗倍率", [1, 2, 5, 10, 50])}
@@ -1927,7 +1947,7 @@
       });
     });
     panelEl.querySelector("#rm-reset-live")?.addEventListener("click", () => {
-      api.set({ infReroll: false, cardRarityMode: "normal", chestGold: false, baseExpMult: 1, jobExpMult: 1, gearDropMult: 1, cardDropMult: 1, unlockAllStages: false });
+      api.set({ infReroll: false, cardRarityMode: "normal", chestGold: false, dmgMult: 1, defMult: 1, hpMult: 1, baseExpMult: 1, jobExpMult: 1, gearDropMult: 1, cardDropMult: 1, unlockAllStages: false });
       setStatus("已將即時金手指全部恢復為原版預設。");
     });
 
