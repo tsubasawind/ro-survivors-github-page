@@ -34,6 +34,24 @@
     { id: "acc1", label: "飾品 1", gear: "acc" },
     { id: "acc2", label: "飾品 2", gear: "acc" },
   ];
+  const SPAWN_SLOTS = [
+    { id: "weapon", label: "武器" },
+    { id: "shield", label: "盾牌" },
+    { id: "armor", label: "盔甲" },
+    { id: "head_top", label: "頭上" },
+    { id: "head_mid", label: "頭中" },
+    { id: "head_low", label: "頭下" },
+    { id: "garment", label: "披肩" },
+    { id: "shoes", label: "鞋子" },
+    { id: "acc", label: "飾品" },
+  ];
+  const SPAWN_SLOT_LABEL = Object.fromEntries(SPAWN_SLOTS.map((s) => [s.id, s.label]));
+  const WTYPE_LABELS = {
+    "활": "弓", "권총": "手槍", "라이플": "來福槍", "샷건": "霰彈槍", "수리검": "風魔手裡劍",
+    "롯드": "法杖", "검": "單手劍", "양손검": "雙手劍", "창": "單手矛", "양손창": "雙手矛",
+    "양손도끼": "雙手斧", "단검": "短劍", "클럽": "鈍器", "도끼": "單手斧", "카타르": "拳刃",
+    "너클": "拳套", "책": "書本", "악기": "樂器", "채찍": "鞭子",
+  };
   const QUALITIES = [
     { id: 0, name: "普通", color: "#cbd5e1" },
     { id: 1, name: "優良", color: "#4ade80" },
@@ -914,10 +932,25 @@
     };
   }
 
+  let batchSnapshotTaken = false;
+  let pendingReloadCount = 0;
+  let pendingReloadSummary = [];
+
   function snapshotBeforeEdit() {
+    if (batchSnapshotTaken) return;
     try {
       localStorage.setItem(BACKUP_KEY, JSON.stringify(collectSaveData()));
+      batchSnapshotTaken = true;
     } catch {}
+  }
+
+  function markPendingReload(tag, msg) {
+    pendingReloadCount += 1;
+    if (tag && !pendingReloadSummary.includes(tag)) {
+      pendingReloadSummary.push(tag);
+      if (pendingReloadSummary.length > 4) pendingReloadSummary = pendingReloadSummary.slice(-4);
+    }
+    setStatus(msg || `已暫存修改（${tag}），可繼續編輯其他項目，最後按上方「立即重新整理套用」。`);
   }
 
   function restoreLastSnapshot() {
@@ -973,6 +1006,19 @@
   let jewelSearch = "";
   let jewelColorFilter = "all";
   let onlyOwnedJewels = false;
+  const pendingJewelEdits = new Map();
+  let spawnSlotFilter = "weapon";
+  let spawnSearch = "";
+  let spawnJobOnly = false;
+  let spawnItemId = 0;
+  let spawnQty = 1;
+  let spawnDraft = { quality: 5, tier: 4, refine: 10, cardCount: 4, affixes: [], jewels: [] };
+  let spawnNewAffixStat = "dmg";
+  let spawnNewAffixSkill = "";
+  let spawnNewAffixVal = 15;
+  let spawnSkillAllJobs = false;
+  let spawnJewelSearch = "";
+  let spawnJewelAllColors = false;
   let statusMsg = "";
 
   function ensureStyles() {
@@ -1024,6 +1070,7 @@
       "#ro-local-mod .rm-tag.inf{background:rgba(52,211,153,.18);color:#a7f3d0}",
       "#ro-local-mod .rm-muted{color:#94a3b8;font-size:11px}",
       "#ro-local-mod .rm-msg{padding:7px 10px;border-radius:6px;background:rgba(34,197,94,.16);border:1px solid rgba(34,197,94,.35);color:#bbf7d0;font-size:12px}",
+      "#ro-local-mod .rm-reload-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 12px;background:rgba(245,158,11,.16);border-bottom:1px solid rgba(245,158,11,.38);color:#fde68a;font-size:12px;flex-wrap:wrap}",
     ].join("");
     document.head.appendChild(style);
   }
@@ -1291,7 +1338,7 @@
             </label>
             <label>Tier
               <select id="rm-gear-tier">
-                ${[1, 2, 3, 4].map((t) => `<option value="${t}" ${draft.tier === t ? "selected" : ""}>T${t}</option>`).join("")}
+                ${Array.from({ length: Math.max(4, getGameMaxTier()) }, (_, i) => i + 1).map((t) => `<option value="${t}" ${draft.tier === t ? "selected" : ""}>T${t}</option>`).join("")}
               </select>
             </label>
             <label>精煉 <input type="number" id="rm-gear-refine" min="0" max="10" value="${draft.refine}" style="width:62px"></label>
@@ -1306,7 +1353,7 @@
             <span class="rm-sec">裝備詞綴（目前 ${draft.affixes.length} 條，不限條數）</span>
             <button type="button" class="rm-btn xs sub" id="rm-affix-clear">清空詞綴</button>
           </div>
-          <div class="rm-list" style="max-height:165px">
+          <div class="rm-list" data-scroll-id="gear-affixes" style="max-height:165px">
             ${draft.affixes.map((af, idx) => {
               const meta = AFFIX_BY_STAT[af.stat];
               const label = af.stat === "skill"
@@ -1368,8 +1415,8 @@
         </div>
 
         <div class="rm-row">
-          <span class="rm-muted">會自動保留備份快照，套用後重新整理生效。</span>
-          <button type="button" class="rm-btn" id="rm-save-gear">套用這件裝備修改並重整</button>
+          <span class="rm-muted">會自動保留備份並寫入存檔，可繼續修改其他裝備或分頁，全部改完按上方「立即重新整理套用」。</span>
+          <button type="button" class="rm-btn" id="rm-save-gear">暫存這件裝備修改</button>
         </div>
       `;
     }
@@ -1397,6 +1444,237 @@
         </div>
       </div>
       ${editorHtml}
+    `;
+  }
+
+  function getGameMaxTier() {
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    const bridgeTiers = bridge && Array.isArray(bridge.tiers) ? bridge.tiers : null;
+    if (bridgeTiers && bridgeTiers.length) {
+      const m = Math.max(...bridgeTiers.map((x) => Number(x && x.tier) || 1));
+      if (Number.isFinite(m) && m >= 1) return m;
+    }
+    return 4;
+  }
+
+  function tierToIlvl(tier) {
+    const t = Math.max(1, Math.floor(Number(tier) || 1));
+    const map = { 1: 10, 2: 28, 3: 48, 4: 60 };
+    return map[t] ?? (t * 15);
+  }
+
+  function genItemUid(idx) {
+    return Math.random().toString(36).slice(2, 10) + Date.now().toString(36) + (idx ? "_" + idx : "");
+  }
+
+  function getSpawnCatalogEntries() {
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    if (!bridge || !bridge.items) return [];
+    const list = [];
+    for (const [idStr, def] of Object.entries(bridge.items)) {
+      if (!def || def.starter || !def.slot || !SPAWN_SLOT_LABEL[def.slot]) continue;
+      const id = Number(def.id ?? idStr);
+      if (!Number.isFinite(id)) continue;
+      let name = "裝備 #" + id;
+      try {
+        if (typeof bridge.itemName === "function") name = bridge.itemName(id) || name;
+      } catch {}
+      const wtype = def.wtype || "";
+      const wtypeZh = WTYPE_LABELS[wtype] || wtype;
+      const jobs = Array.isArray(def.jobs) ? def.jobs : null;
+      list.push({ id, slot: def.slot, name, wtype, wtypeZh, jobs, rare: !!def.rare, cardSlots: def.cardSlots ?? 0, def });
+    }
+    return list.sort((a, b) => a.id - b.id);
+  }
+
+  function itemMatchesCharJob(item, ch) {
+    if (!item || !item.jobs || !item.jobs.length || !ch) return true;
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    const effJob = getEffectiveCharJob(ch);
+    const chain = bridge && typeof bridge.jobChain === "function" ? bridge.jobChain(effJob) : [effJob];
+    return chain.some((j) => item.jobs.includes(j));
+  }
+
+  function renderSpawnTab() {
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    const catalog = getSpawnCatalogEntries();
+    if (!catalog.length) {
+      return `<div class="rm-group"><div class="rm-muted">尚未讀取到遊戲裝備資料表，請等待遊戲完全載入後再開啟本分頁。</div></div>`;
+    }
+    const chars = readJson(CHARS_KEY, []);
+    if (Array.isArray(chars) && chars.length && (!selectedCharId || !chars.some((c) => c.id === selectedCharId))) {
+      selectedCharId = chars[0].id;
+    }
+    const ch = Array.isArray(chars) ? (chars.find((c) => c.id === selectedCharId) || chars[0] || null) : null;
+    const acc = readJson(ACCOUNT_KEY, { inventory: [] });
+    const invCount = Array.isArray(acc.inventory) ? acc.inventory.length : 0;
+
+    const slotCounts = {};
+    for (const s of SPAWN_SLOTS) slotCounts[s.id] = 0;
+    for (const it of catalog) slotCounts[it.slot] = (slotCounts[it.slot] || 0) + 1;
+
+    const sq = spawnSearch.trim().toLowerCase();
+    const filtered = catalog.filter((it) => {
+      if (it.slot !== spawnSlotFilter) return false;
+      if (spawnJobOnly && ch && !itemMatchesCharJob(it, ch)) return false;
+      if (!sq) return true;
+      const jobStr = it.jobs ? it.jobs.join(" ").toLowerCase() : "";
+      return String(it.id).includes(sq) || it.name.toLowerCase().includes(sq) || it.wtypeZh.toLowerCase().includes(sq) || jobStr.includes(sq);
+    });
+
+    if (!filtered.some((it) => it.id === spawnItemId)) {
+      spawnItemId = filtered.length ? filtered[0].id : 0;
+    }
+    const chosen = filtered.find((it) => it.id === spawnItemId) || null;
+    const maxTier = Math.max(4, getGameMaxTier());
+    if (spawnDraft.tier > maxTier) spawnDraft.tier = maxTier;
+    const qMeta = QUALITIES[spawnDraft.quality] || QUALITIES[5];
+    const jewelSockets = spawnDraft.tier >= 3 ? (spawnDraft.quality >= 5 ? 2 : 1) : 0;
+
+    const allSkills = getSkillList();
+    const skills = getSkillListForChar(ch, spawnSkillAllJobs);
+    if (!spawnNewAffixSkill || !skills.some((s) => s.id === spawnNewAffixSkill)) {
+      spawnNewAffixSkill = skills.length ? skills[0].id : "";
+    }
+    const addMeta = AFFIX_BY_STAT[spawnNewAffixStat] || AFFIX_META[0];
+    const skillNameMap = Object.fromEntries(allSkills.map((s) => [s.id, s.name]));
+
+    const topJewels = getAllTopJewels();
+    const jq = spawnJewelSearch.trim().toLowerCase();
+    const filteredJewels = topJewels.filter((j) => {
+      if (!spawnJewelAllColors && !jewelMatchesSlot(j.color, spawnSlotFilter)) return false;
+      if (!jq) return true;
+      return j.key.toLowerCase().includes(jq) || j.name.toLowerCase().includes(jq) || j.eff.toLowerCase().includes(jq);
+    });
+
+    return `
+      <div class="rm-group">
+        <div class="rm-row">
+          <span class="rm-sec">動態裝備目錄（共讀取 ${catalog.length} 件，隨遊戲更新自動納入新裝）</span>
+          <span class="rm-muted">目前背包：${invCount} 件</span>
+        </div>
+        ${chars.length ? `<div class="rm-row">
+          <span class="rm-muted">參考角色（篩選可穿戴裝備與技能詞綴）</span>
+          <select id="rm-spawn-char" style="flex:1;max-width:260px">
+            ${chars.map((c) => `<option value="${esc(c.id)}" ${ch && c.id === ch.id ? "selected" : ""}>${esc(c.name)} · ${esc(getEffectiveCharJob(c))}</option>`).join("")}
+          </select>
+        </div>` : ""}
+        <div class="rm-row" style="gap:4px;justify-content:flex-start">
+          ${SPAWN_SLOTS.map((s) => `<button type="button" class="rm-btn xs ${spawnSlotFilter === s.id ? "" : "sub"}" data-spawn-slot="${s.id}">${esc(s.label)} (${slotCounts[s.id] || 0})</button>`).join("")}
+        </div>
+        <div class="rm-row">
+          <input type="text" id="rm-spawn-search" placeholder="搜尋裝備名稱 / 武器類型（弓、短劍、斧…）/ ID..." value="${esc(spawnSearch)}" style="flex:1">
+          ${ch ? `<label class="rm-chk" style="font-weight:400;font-size:11px"><input type="checkbox" id="rm-spawn-job-only" ${spawnJobOnly ? "checked" : ""}>僅本角色可穿</label>` : ""}
+        </div>
+        <div class="rm-row">
+          <span style="min-width:58px">選擇裝備</span>
+          <select id="rm-spawn-item" style="flex:1;max-width:440px">
+            ${filtered.length
+              ? filtered.map((it) => {
+                  const extra = [it.wtypeZh, it.rare ? "稀有" : "", it.jobs ? it.jobs.join("/") : ""].filter(Boolean).join(" · ");
+                  return `<option value="${it.id}" ${it.id === spawnItemId ? "selected" : ""}>${esc(it.name)} (#${it.id}${extra ? " · " + esc(extra) : ""})</option>`;
+                }).join("")
+              : `<option value="0">（此篩選條件下無裝備）</option>`}
+          </select>
+        </div>
+        ${chosen ? `<div class="rm-muted">部位：<b>${esc(SPAWN_SLOT_LABEL[chosen.slot])}</b>${chosen.wtypeZh ? ` · 類型：<b>${esc(chosen.wtypeZh)}</b>` : ""}${chosen.jobs ? ` · 適用職業：${esc(chosen.jobs.join(", "))}` : " · 全職業通用"}${chosen.rare ? " · ★ 稀有裝備" : ""}</div>` : ""}
+      </div>
+
+      <div class="rm-group">
+        <div class="rm-row">
+          <span class="rm-sec" style="color:${qMeta.color}">新增裝備屬性設定${chosen ? "：" + esc(chosen.name) : ""}</span>
+          <div class="rm-row" style="gap:4px">
+            <button type="button" class="rm-btn xs" id="rm-spawn-max-relic">一鍵設 T${maxTier} 聖物 +10</button>
+            <button type="button" class="rm-btn xs sub" id="rm-spawn-reset-draft">重設表單</button>
+          </div>
+        </div>
+        <div class="rm-row">
+          <label>品質
+            <select id="rm-spawn-quality">
+              ${QUALITIES.map((q) => `<option value="${q.id}" ${spawnDraft.quality === q.id ? "selected" : ""}>${q.id} · ${q.name}</option>`).join("")}
+            </select>
+          </label>
+          <label>Tier
+            <select id="rm-spawn-tier">
+              ${Array.from({ length: maxTier }, (_, i) => i + 1).map((t) => `<option value="${t}" ${spawnDraft.tier === t ? "selected" : ""}>T${t}</option>`).join("")}
+            </select>
+          </label>
+          <label>精煉 <input type="number" id="rm-spawn-refine" min="0" max="10" value="${spawnDraft.refine}" style="width:58px"></label>
+          <label>卡洞 <input type="number" id="rm-spawn-slots" min="0" max="8" value="${spawnDraft.cardCount}" style="width:58px"></label>
+          <label>數量 <input type="number" id="rm-spawn-qty" min="1" max="10" value="${spawnQty}" style="width:54px"></label>
+        </div>
+      </div>
+
+      <div class="rm-group">
+        <div class="rm-row">
+          <span class="rm-sec">附加詞綴（目前 ${spawnDraft.affixes.length} 條，不限條數）</span>
+          <button type="button" class="rm-btn xs sub" id="rm-spawn-affix-clear">清空詞綴</button>
+        </div>
+        <div class="rm-list" data-scroll-id="spawn-affixes" style="max-height:165px">
+          ${spawnDraft.affixes.map((af, idx) => {
+            const meta = AFFIX_BY_STAT[af.stat];
+            const label = af.stat === "skill"
+              ? `技能傷害：${skillNameMap[af.skill] || af.skill || "?"} (%)`
+              : (meta ? meta.label : af.stat);
+            const unit = meta && meta.pct ? "%" : "";
+            return `<div class="rm-item">
+              <span style="flex:1">${esc(label)}</span>
+              <div class="rm-row" style="gap:4px">
+                <input type="number" step="${meta ? meta.step : 0.1}" data-spawn-affix-idx="${idx}" value="${formatAffixInputVal(af)}" style="width:78px">
+                <span class="rm-muted" style="min-width:14px">${unit}</span>
+                <button type="button" class="rm-btn xs danger" data-spawn-affix-del="${idx}">刪</button>
+              </div>
+            </div>`;
+          }).join("") || `<div class="rm-muted">目前無附加詞綴（可留空或於下方自由新增）。</div>`}
+        </div>
+        <div class="rm-row" style="padding-top:4px;border-top:1px dashed rgba(148,163,184,.2)">
+          <select id="rm-spawn-new-stat" style="flex:1;min-width:140px">
+            ${AFFIX_META.map((a) => `<option value="${a.stat}" ${spawnNewAffixStat === a.stat ? "selected" : ""}>${esc(a.label)}</option>`).join("")}
+          </select>
+          ${spawnNewAffixStat === "skill" ? `<select id="rm-spawn-new-skill" style="flex:1;min-width:130px">
+            ${skills.map((s) => `<option value="${esc(s.id)}" ${spawnNewAffixSkill === s.id ? "selected" : ""}>${esc(s.name)}</option>`).join("")}
+          </select>` : ""}
+          <input type="number" id="rm-spawn-new-val" step="${addMeta.step}" value="${spawnNewAffixVal}" style="width:74px">
+          <span class="rm-muted">${addMeta.pct ? "%" : "點"}</span>
+          <button type="button" class="rm-btn xs" id="rm-spawn-affix-add">＋新增</button>
+        </div>
+        ${spawnNewAffixStat === "skill" ? `<div class="rm-row">
+          <span class="rm-muted">${spawnSkillAllJobs || !ch ? `目前顯示全職業技能（共 ${skills.length} 項）` : `已依角色職業（${esc(getEffectiveCharJob(ch))}）篩選（共 ${skills.length} 項）`}</span>
+          <label class="rm-chk" style="font-weight:400;font-size:11px"><input type="checkbox" id="rm-spawn-sk-all" ${spawnSkillAllJobs ? "checked" : ""}>顯示全職業技能</label>
+        </div>` : ""}
+      </div>
+
+      <div class="rm-group">
+        <div class="rm-row">
+          <span class="rm-sec">預先鑲嵌頂級寶石（本裝目前 ${jewelSockets} 孔）</span>
+          <label class="rm-chk" style="font-weight:400;font-size:11px"><input type="checkbox" id="rm-sj-all" ${spawnJewelAllColors ? "checked" : ""}>顯示全部顏色</label>
+        </div>
+        ${jewelSockets === 0
+          ? `<div class="rm-muted">需要 Tier 3 以上（T3 / T4）才會開放寶石孔（一般裝 1 孔、聖物 2 孔）。</div>`
+          : `<div class="rm-row">
+              <input type="text" id="rm-sj-search" placeholder="篩選頂級寶石（例：DEX / 神聖之光 / 暴擊）..." value="${esc(spawnJewelSearch)}" style="flex:1">
+            </div>
+            ${Array.from({ length: jewelSockets }, (_, holeIdx) => {
+              const curKey = spawnDraft.jewels[holeIdx] || "";
+              const curInfo = curKey ? formatJewelLabel(curKey) : null;
+              const opts = filteredJewels.slice(0, 150);
+              const curInOpts = !curKey || opts.some((j) => j.key === curKey);
+              return `<div class="rm-row">
+                <span style="min-width:46px">孔 ${holeIdx + 1}</span>
+                <select data-spawn-jewel="${holeIdx}" style="flex:1;max-width:420px">
+                  <option value="">（空孔）</option>
+                  ${!curInOpts ? `<option value="${esc(curKey)}" selected>${esc(curInfo ? curInfo.name + (curInfo.eff ? " · " + curInfo.eff : "") : curKey)}</option>` : ""}
+                  ${opts.map((j) => `<option value="${esc(j.key)}" ${curKey === j.key ? "selected" : ""}>[${j.color.toUpperCase()}] ${esc(j.name)}${j.eff ? " · " + esc(j.eff) : ""}</option>`).join("")}
+                </select>
+                <button type="button" class="rm-btn xs sub" data-spawn-jewel-clr="${holeIdx}">拔除</button>
+              </div>`;
+            }).join("")}`}
+      </div>
+
+      <div class="rm-row">
+        <span class="rm-muted">新增後會暫存寫入帳號物品欄，可連續製作多件裝備，最後按上方「立即重新整理套用」。</span>
+        <button type="button" class="rm-btn" id="rm-spawn-add-btn" ${chosen ? "" : "disabled style='opacity:.5;cursor:not-allowed'"}>加入物品欄（背包）</button>
+      </div>
     `;
   }
 
@@ -1528,8 +1806,8 @@
         </div>
       </div>
       <div class="rm-row">
-        <span class="rm-muted">修改存檔前會自動保留備份，點套用後頁面會重新整理生效。</span>
-        <button type="button" class="rm-btn" id="rm-save-char">套用角色修改並重整</button>
+        <span class="rm-muted">修改會先寫入存檔（自動留備份），全部改完後再按上方「立即重新整理套用」即可生效。</span>
+        <button type="button" class="rm-btn" id="rm-save-char">暫存角色與塔點修改</button>
       </div>
     `;
   }
@@ -1618,11 +1896,14 @@
           <input type="text" id="rm-jewel-search" placeholder="搜尋寶石名 / 技能..." value="${esc(jewelSearch)}" style="flex:1;min-width:120px">
           <label class="rm-chk" style="font-weight:400"><input type="checkbox" id="rm-jewel-owned" ${onlyOwnedJewels ? "checked" : ""}>只看已擁有</label>
         </div>
-        <div class="rm-list" style="max-height:180px">
-          ${filteredJewels.slice(0, 100).map((j) => `<div class="rm-item">
+        <div class="rm-list" data-scroll-id="acc-jewels" style="max-height:180px">
+          ${filteredJewels.slice(0, 100).map((j) => {
+            const val = pendingJewelEdits.has(j.key) ? pendingJewelEdits.get(j.key) : j.count;
+            return `<div class="rm-item">
             <span>[${j.color.toUpperCase()}] ${esc(j.name)} <span class="rm-muted">${esc(j.eff || j.key)}</span></span>
-            <input type="number" data-jewel-key="${esc(j.key)}" min="0" max="9999" value="${j.count}" style="width:74px">
-          </div>`).join("") || `<div class="rm-muted">找不到符合條件的寶石。</div>`}
+            <input type="number" data-jewel-key="${esc(j.key)}" min="0" max="9999" value="${val}" style="width:74px">
+          </div>`;
+          }).join("") || `<div class="rm-muted">找不到符合條件的寶石。</div>`}
           ${filteredJewels.length > 100 ? `<div class="rm-muted">僅顯示前 100 筆，請選顏色或輸入關鍵字縮小範圍。</div>` : ""}
         </div>
       </div>
@@ -1644,7 +1925,7 @@
           <input type="text" id="rm-card-search" placeholder="搜尋卡名 / 部位 / ID..." value="${esc(cardSearch)}" style="flex:1">
           <label class="rm-chk" style="font-weight:400"><input type="checkbox" id="rm-card-owned" ${onlyOwnedCards ? "checked" : ""}>只看已擁有</label>
         </div>
-        <div class="rm-list">
+        <div class="rm-list" data-scroll-id="acc-cards">
           ${filtered.slice(0, 300).map((c) => {
             const val = pendingCardEdits.has(c.id) ? pendingCardEdits.get(c.id) : c.count;
             const slotLabel = CARD_SLOT_LABEL[c.compound] || c.compound || "";
@@ -1657,8 +1938,8 @@
         </div>
       </div>
       <div class="rm-row">
-        <span class="rm-muted">點套用後會寫入帳號存檔並重新整理生效。</span>
-        <button type="button" class="rm-btn" id="rm-save-acc">套用資源／寶石／卡片並重整</button>
+        <span class="rm-muted">點暫存會寫入帳號存檔，可繼續編輯其他分頁，全部改完再按上方「立即重新整理套用」。</span>
+        <button type="button" class="rm-btn" id="rm-save-acc">暫存資源／寶石／卡片修改</button>
       </div>
     `;
   }
@@ -1763,7 +2044,7 @@
         <div class="rm-muted">
           依本角色職業、已點天賦與目前武器自動列出（武器外已勾選 ${enabledNonBasic}/${catalog.maxActive}）。順序越上越優先；進戰鬥後會先湊齊勾選技能 → 抽滿各技能 +1 → 補滿有限詞條（範圍／持續等）→ 最後自動無限衝傷害／冷卻（未勾技能不放逐、權重最低）。
         </div>
-        <div class="rm-list" style="max-height:270px;gap:6px">
+        <div class="rm-list" data-scroll-id="auto-skills" style="max-height:270px;gap:6px">
           ${visibleSkills.length ? visibleSkills.map((sk, idx) => {
             const meta = catMap.get(sk.id);
             const isExp = expandedAutoSkill === sk.id;
@@ -1843,13 +2124,25 @@
     `;
   }
 
-  function renderPanel() {
+  function renderPanel(opts) {
     if (!panelEl) return;
+    const resetScroll = !!(opts && opts.resetScroll);
+    let savedBodyScroll = 0;
+    const savedInnerScrolls = new Map();
+    if (!resetScroll) {
+      const prevBody = panelEl.querySelector(".rm-body");
+      if (prevBody) savedBodyScroll = prevBody.scrollTop;
+      panelEl.querySelectorAll("[data-scroll-id]").forEach((el) => {
+        if (el.dataset.scrollId) savedInnerScrolls.set(el.dataset.scrollId, el.scrollTop);
+      });
+    }
+
     const tabs = [
       ["live", "即時金手指"],
       ["auto", "自動選卡"],
       ["char", "角色與塔點"],
-      ["gear", "身上裝備與寶石"],
+      ["gear", "身上裝備"],
+      ["spawn", "新增裝備"],
       ["acc", "資源／寶石／卡片"],
       ["transfer", "存檔與還原"],
     ];
@@ -1858,8 +2151,16 @@
     else if (activeTab === "auto") bodyHtml = renderAutoTab();
     else if (activeTab === "char") bodyHtml = renderCharTab();
     else if (activeTab === "gear") bodyHtml = renderGearTab();
+    else if (activeTab === "spawn") bodyHtml = renderSpawnTab();
     else if (activeTab === "acc") bodyHtml = renderAccountTab();
     else bodyHtml = renderTransferTab();
+
+    const reloadBarHtml = pendingReloadCount > 0
+      ? `<div class="rm-reload-bar">
+          <span>已暫存 <b>${pendingReloadCount}</b> 項存檔變更${pendingReloadSummary.length ? `（${esc(pendingReloadSummary.join("、"))}）` : ""}，全部改完再按一次重整即可套用。</span>
+          <button type="button" class="rm-btn xs" id="rm-reload-now">立即重新整理套用</button>
+        </div>`
+      : "";
 
     panelEl.innerHTML = `
       <div class="rm-head" id="rm-drag-head" title="按住標題列可拖曳移動">
@@ -1869,12 +2170,22 @@
       <div class="rm-tabs">
         ${tabs.map(([id, label]) => `<button type="button" class="rm-tab ${activeTab === id ? "on" : ""}" data-tab="${id}">${label}</button>`).join("")}
       </div>
+      ${reloadBarHtml}
       <div class="rm-body">
         ${statusMsg ? `<div class="rm-msg">${esc(statusMsg)}</div>` : ""}
         ${bodyHtml}
       </div>
     `;
     bindPanelEvents();
+
+    if (!resetScroll) {
+      const nextBody = panelEl.querySelector(".rm-body");
+      if (nextBody) nextBody.scrollTop = savedBodyScroll;
+      panelEl.querySelectorAll("[data-scroll-id]").forEach((el) => {
+        const sid = el.dataset.scrollId;
+        if (sid && savedInnerScrolls.has(sid)) el.scrollTop = savedInnerScrolls.get(sid);
+      });
+    }
   }
 
   function setStatus(msg) {
@@ -1914,11 +2225,12 @@
       dragState = { startX: e.clientX, startY: e.clientY, startLeft: rect.left, startTop: rect.top };
     });
     panelEl.querySelector("#rm-close")?.addEventListener("click", () => togglePanel(false));
+    panelEl.querySelector("#rm-reload-now")?.addEventListener("click", () => location.reload());
     panelEl.querySelectorAll("[data-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
         activeTab = btn.dataset.tab;
         statusMsg = "";
-        renderPanel();
+        renderPanel({ resetScroll: true });
       });
     });
 
@@ -2091,8 +2403,7 @@
       ch.mvpsDefeated = [...new Set([...(ch.mvpsDefeated || []), ...payload.mvps])];
       ch.stagesCleared = [...new Set([...(ch.stagesCleared || []), ...payload.stages])];
       localStorage.setItem(CHARS_KEY, JSON.stringify(chars));
-      setStatus("已寫入全關卡與 MVP 解鎖紀錄，重新整理中…");
-      setTimeout(() => location.reload(), 400);
+      markPendingReload("關卡解鎖", "已暫存全關卡與 MVP 解鎖紀錄，可繼續編輯或按上方「立即重新整理套用」。");
     });
     panelEl.querySelector("#rm-save-char")?.addEventListener("click", () => {
       const chars = readJson(CHARS_KEY, []);
@@ -2135,8 +2446,7 @@
         };
       }
       localStorage.setItem(CHARS_KEY, JSON.stringify(chars));
-      setStatus("已儲存角色修改，重新整理中…");
-      setTimeout(() => location.reload(), 400);
+      markPendingReload("角色與塔點", "已暫存角色與塔點修改，可繼續編輯其他項目，全部改完按上方「立即重新整理套用」。");
     });
 
     panelEl.querySelectorAll("[data-add-input]").forEach((btn) => {
@@ -2190,9 +2500,16 @@
       for (const entry of getCardEntries()) {
         acc.cards[entry.id] = (acc.cards[entry.id] || 0) + 1;
       }
+      pendingCardEdits.clear();
       localStorage.setItem(ACCOUNT_KEY, JSON.stringify(acc));
-      setStatus("已為全部卡片各 +1 張，重新整理中…");
-      setTimeout(() => location.reload(), 400);
+      markPendingReload("全部卡片 +1", "已暫存：全部卡片各 +1 張，可繼續編輯其他項目，最後按上方「立即重新整理套用」。");
+    });
+    panelEl.querySelectorAll("[data-jewel-key]").forEach((inp) => {
+      inp.addEventListener("change", () => {
+        const jkey = inp.dataset.jewelKey;
+        const v = Math.floor(clampNum(inp.value, 0, 9999, 0));
+        pendingJewelEdits.set(jkey, v);
+      });
     });
     panelEl.querySelector("#rm-jewel-color")?.addEventListener("change", (e) => {
       jewelColorFilter = e.target.value;
@@ -2221,9 +2538,9 @@
           acc.jewels[j.key] = (acc.jewels[j.key] || 0) + 10;
         }
       }
+      pendingJewelEdits.clear();
       localStorage.setItem(ACCOUNT_KEY, JSON.stringify(acc));
-      setStatus("已為全部頂級綠／橘／藍寶石各 +10 顆，重新整理中…");
-      setTimeout(() => location.reload(), 400);
+      markPendingReload("頂級寶石 +10", "已暫存：全部頂級綠／橘／藍寶石各 +10 顆，可繼續編輯，最後按上方「立即重新整理套用」。");
     });
     panelEl.querySelector("#rm-save-acc")?.addEventListener("click", () => {
       const acc = readJson(ACCOUNT_KEY, { inventory: [], cards: {}, kafra: 0, materials: {}, jewels: {}, unlocks: [], dust: 0 });
@@ -2242,11 +2559,16 @@
         else delete acc.materials[i.dataset.ballId];
       });
       acc.jewels = { ...(acc.jewels || {}) };
+      for (const [jkey, v] of pendingJewelEdits.entries()) {
+        if (v > 0) acc.jewels[jkey] = v;
+        else delete acc.jewels[jkey];
+      }
       panelEl.querySelectorAll("[data-jewel-key]").forEach((i) => {
         const v = Math.floor(clampNum(i.value, 0, 9999, 0));
         if (v > 0) acc.jewels[i.dataset.jewelKey] = v;
         else delete acc.jewels[i.dataset.jewelKey];
       });
+      pendingJewelEdits.clear();
       acc.cards = { ...(acc.cards || {}) };
       for (const [cid, v] of pendingCardEdits.entries()) {
         if (v > 0) acc.cards[cid] = v;
@@ -2259,8 +2581,7 @@
       });
       pendingCardEdits.clear();
       localStorage.setItem(ACCOUNT_KEY, JSON.stringify(acc));
-      setStatus("已儲存帳號資源、寶石與卡片，重新整理中…");
-      setTimeout(() => location.reload(), 400);
+      markPendingReload("資源／寶石／卡片", "已暫存帳號資源、寶石與卡片修改，可繼續編輯其他分頁，全部改完按上方「立即重新整理套用」。");
     });
 
     // 身上裝備與寶石分頁事件
@@ -2283,10 +2604,10 @@
     panelEl.querySelector("#rm-gear-max-relic")?.addEventListener("click", () => {
       if (!gearDraft) return;
       gearDraft.quality = 5;
-      gearDraft.tier = 4;
+      gearDraft.tier = Math.max(4, getGameMaxTier());
       gearDraft.refine = 10;
       gearDraft.cardCount = Math.max(gearDraft.cardCount, 4);
-      setStatus("已套用暫存：T4 聖物 +10（至少 4 洞），記得按下方「套用這件裝備修改並重整」。");
+      setStatus(`已設為 T${gearDraft.tier} 聖物 +10（至少 4 洞），記得按下方「暫存這件裝備修改」。`);
     });
     panelEl.querySelector("#rm-gear-quality")?.addEventListener("change", (e) => {
       if (!gearDraft) return;
@@ -2445,11 +2766,208 @@
         delete target.jewels;
       }
       delete target.unid;
+      const savedName = getGearName(target);
       localStorage.setItem(ACCOUNT_KEY, JSON.stringify(acc));
       gearDraftUid = "";
       gearDraft = null;
-      setStatus("已儲存裝備與寶石修改，重新整理中…");
-      setTimeout(() => location.reload(), 400);
+      markPendingReload("身上裝備", `已暫存裝備「${savedName}」修改，可繼續改其他部位或分頁，全部改完按上方「立即重新整理套用」。`);
+    });
+
+    // 新增裝備至物品欄分頁事件
+    panelEl.querySelector("#rm-spawn-char")?.addEventListener("change", (e) => {
+      selectedCharId = e.target.value;
+      renderPanel();
+    });
+    panelEl.querySelectorAll("[data-spawn-slot]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        spawnSlotFilter = btn.dataset.spawnSlot;
+        spawnItemId = 0;
+        spawnDraft.jewels = [];
+        renderPanel();
+      });
+    });
+    panelEl.querySelector("#rm-spawn-search")?.addEventListener("input", (e) => {
+      spawnSearch = e.target.value;
+      const pos = e.target.selectionStart;
+      renderPanel();
+      const nextInp = panelEl.querySelector("#rm-spawn-search");
+      if (nextInp) {
+        nextInp.focus();
+        nextInp.setSelectionRange(pos, pos);
+      }
+    });
+    panelEl.querySelector("#rm-spawn-job-only")?.addEventListener("change", (e) => {
+      spawnJobOnly = e.target.checked;
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-spawn-item")?.addEventListener("change", (e) => {
+      spawnItemId = Number(e.target.value) || 0;
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-spawn-max-relic")?.addEventListener("click", () => {
+      const maxT = Math.max(4, getGameMaxTier());
+      spawnDraft.quality = 5;
+      spawnDraft.tier = maxT;
+      spawnDraft.refine = 10;
+      spawnDraft.cardCount = Math.max(spawnDraft.cardCount, 4);
+      setStatus(`已設為 T${maxT} 聖物 +10（至少 4 洞）。`);
+    });
+    panelEl.querySelector("#rm-spawn-reset-draft")?.addEventListener("click", () => {
+      spawnDraft = { quality: 5, tier: Math.max(4, getGameMaxTier()), refine: 10, cardCount: 4, affixes: [], jewels: [] };
+      spawnQty = 1;
+      setStatus("已重設新增裝備表單。");
+    });
+    panelEl.querySelector("#rm-spawn-quality")?.addEventListener("change", (e) => {
+      spawnDraft.quality = Math.floor(clampNum(e.target.value, 0, 5, spawnDraft.quality));
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-spawn-tier")?.addEventListener("change", (e) => {
+      spawnDraft.tier = Math.floor(clampNum(e.target.value, 1, Math.max(4, getGameMaxTier()), spawnDraft.tier));
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-spawn-refine")?.addEventListener("change", (e) => {
+      spawnDraft.refine = Math.floor(clampNum(e.target.value, 0, 10, spawnDraft.refine));
+    });
+    panelEl.querySelector("#rm-spawn-slots")?.addEventListener("change", (e) => {
+      spawnDraft.cardCount = Math.floor(clampNum(e.target.value, 0, 8, spawnDraft.cardCount));
+    });
+    panelEl.querySelector("#rm-spawn-qty")?.addEventListener("change", (e) => {
+      spawnQty = Math.floor(clampNum(e.target.value, 1, 10, 1));
+    });
+    panelEl.querySelectorAll("[data-spawn-affix-idx]").forEach((inp) => {
+      inp.addEventListener("change", () => {
+        const idx = Number(inp.dataset.spawnAffixIdx);
+        const af = spawnDraft.affixes[idx];
+        if (!af) return;
+        const meta = AFFIX_BY_STAT[af.stat];
+        const raw = Number(inp.value);
+        if (!Number.isFinite(raw)) return;
+        af.value = meta && meta.pct ? Number((raw / 100).toFixed(4)) : raw;
+      });
+    });
+    panelEl.querySelectorAll("[data-spawn-affix-del]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        spawnDraft.affixes.splice(Number(btn.dataset.spawnAffixDel), 1);
+        renderPanel();
+      });
+    });
+    panelEl.querySelector("#rm-spawn-affix-clear")?.addEventListener("click", () => {
+      spawnDraft.affixes = [];
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-spawn-new-stat")?.addEventListener("change", (e) => {
+      spawnNewAffixStat = e.target.value;
+      const meta = AFFIX_BY_STAT[spawnNewAffixStat];
+      if (meta) spawnNewAffixVal = meta.def;
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-spawn-new-skill")?.addEventListener("change", (e) => {
+      spawnNewAffixSkill = e.target.value;
+    });
+    panelEl.querySelector("#rm-spawn-sk-all")?.addEventListener("change", (e) => {
+      spawnSkillAllJobs = e.target.checked;
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-spawn-new-val")?.addEventListener("change", (e) => {
+      const n = Number(e.target.value);
+      if (Number.isFinite(n)) spawnNewAffixVal = n;
+    });
+    panelEl.querySelector("#rm-spawn-affix-add")?.addEventListener("click", () => {
+      const meta = AFFIX_BY_STAT[spawnNewAffixStat] || AFFIX_META[0];
+      const valInp = panelEl.querySelector("#rm-spawn-new-val");
+      const raw = Number(valInp ? valInp.value : spawnNewAffixVal);
+      if (!Number.isFinite(raw)) return;
+      spawnNewAffixVal = raw;
+      const entry = {
+        stat: spawnNewAffixStat,
+        value: meta.pct ? Number((raw / 100).toFixed(4)) : raw,
+      };
+      if (spawnNewAffixStat === "skill") {
+        const skSel = panelEl.querySelector("#rm-spawn-new-skill");
+        entry.skill = (skSel && skSel.value) || spawnNewAffixSkill;
+        if (!entry.skill) return;
+      }
+      spawnDraft.affixes.push(entry);
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-sj-all")?.addEventListener("change", (e) => {
+      spawnJewelAllColors = e.target.checked;
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-sj-search")?.addEventListener("input", (e) => {
+      spawnJewelSearch = e.target.value;
+      const pos = e.target.selectionStart;
+      renderPanel();
+      const nextInp = panelEl.querySelector("#rm-sj-search");
+      if (nextInp) {
+        nextInp.focus();
+        nextInp.setSelectionRange(pos, pos);
+      }
+    });
+    panelEl.querySelectorAll("[data-spawn-jewel]").forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const hole = Number(sel.dataset.spawnJewel);
+        while (spawnDraft.jewels.length <= hole) spawnDraft.jewels.push(null);
+        spawnDraft.jewels[hole] = sel.value || null;
+      });
+    });
+    panelEl.querySelectorAll("[data-spawn-jewel-clr]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const hole = Number(btn.dataset.spawnJewelClr);
+        if (hole < spawnDraft.jewels.length) spawnDraft.jewels[hole] = null;
+        renderPanel();
+      });
+    });
+    panelEl.querySelector("#rm-spawn-add-btn")?.addEventListener("click", () => {
+      const selEl = panelEl.querySelector("#rm-spawn-item");
+      const chosenId = Number(selEl ? selEl.value : spawnItemId);
+      const bridge = globalThis.__RO_MOD_BRIDGE;
+      if (!chosenId || !bridge || !bridge.items || !bridge.items[chosenId]) {
+        setStatus("請先選擇一件有效裝備。");
+        return;
+      }
+      const refInp = panelEl.querySelector("#rm-spawn-refine");
+      if (refInp) spawnDraft.refine = Math.floor(clampNum(refInp.value, 0, 10, spawnDraft.refine));
+      const slInp = panelEl.querySelector("#rm-spawn-slots");
+      if (slInp) spawnDraft.cardCount = Math.floor(clampNum(slInp.value, 0, 8, spawnDraft.cardCount));
+      const qtyInp = panelEl.querySelector("#rm-spawn-qty");
+      if (qtyInp) spawnQty = Math.floor(clampNum(qtyInp.value, 1, 10, spawnQty));
+      panelEl.querySelectorAll("[data-spawn-affix-idx]").forEach((inp) => {
+        const idx = Number(inp.dataset.spawnAffixIdx);
+        const af = spawnDraft.affixes[idx];
+        if (!af) return;
+        const meta = AFFIX_BY_STAT[af.stat];
+        const raw = Number(inp.value);
+        if (Number.isFinite(raw)) af.value = meta && meta.pct ? Number((raw / 100).toFixed(4)) : raw;
+      });
+
+      const acc = readJson(ACCOUNT_KEY, { inventory: [], cards: {}, kafra: 0, materials: {}, jewels: {}, unlocks: [], dust: 0 });
+      if (!Array.isArray(acc.inventory)) acc.inventory = [];
+      snapshotBeforeEdit();
+
+      const maxJewels = spawnDraft.tier >= 3 ? (spawnDraft.quality >= 5 ? 2 : 1) : 0;
+      const jewelsClean = maxJewels > 0 ? Array.from({ length: maxJewels }, (_, idx) => spawnDraft.jewels[idx] || null) : [];
+      const hasJewels = jewelsClean.some(Boolean);
+      const affixesClean = spawnDraft.affixes.map((a) => (a.stat === "skill" ? { stat: "skill", skill: a.skill, value: a.value } : { stat: a.stat, value: a.value }));
+
+      for (let i = 0; i < spawnQty; i++) {
+        const itemObj = {
+          uid: genItemUid(i),
+          itemId: chosenId,
+          quality: spawnDraft.quality,
+          tier: spawnDraft.tier,
+          ilvl: tierToIlvl(spawnDraft.tier),
+          cards: Array.from({ length: spawnDraft.cardCount }, () => null),
+          affixes: affixesClean.map((a) => ({ ...a })),
+        };
+        if (spawnDraft.refine > 0) itemObj.refine = spawnDraft.refine;
+        if (hasJewels) itemObj.jewels = [...jewelsClean];
+        acc.inventory.push(itemObj);
+      }
+
+      localStorage.setItem(ACCOUNT_KEY, JSON.stringify(acc));
+      const itemName = getGearName({ itemId: chosenId });
+      markPendingReload("新增裝備", `已將 ${spawnQty} 件「${spawnDraft.refine ? "+" + spawnDraft.refine + " " : ""}${itemName}」加入物品欄（目前背包共 ${acc.inventory.length} 件），全部改完再按上方「立即重新整理套用」。`);
     });
 
     panelEl.querySelector("#rm-export-json")?.addEventListener("click", () => {
