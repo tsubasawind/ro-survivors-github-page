@@ -250,14 +250,14 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
-  // 13. 戰鬥即時倍率：防禦倍率（hurtPlayer 承受傷害除以防禦倍率，最低扣 1）
+  // 13. 戰鬥即時倍率：防禦倍率（hurtPlayer 承受傷害除以防禦倍率，最低扣 1；同時相容 1.8.0 與 2.0.0）
   results.push(
     applyReplace(
       out,
       "即時金手指：防禦倍率",
-      /if \(s\) return Math\.round\(e \* taken\);\s*const mitigated = \(e - this\.stats\.armor - this\.buffValue\("armor"\)\) \* \(1 - y\) \* \(1 - ([a-zA-Z_$][\w$]*)\(this\.stats\.def\)\);\s*return Math\.max\(1, Math\.round\(mitigated \* taken\)\);/,
-      (_, Jr) =>
-        `const __dm=Math.max(.1,globalThis.__RO_MOD?.get?.().defMult??1);if (s) return e<=0?0:Math.max(1,Math.round(e * taken / __dm));const mitigated = (e - this.stats.armor - this.buffValue("armor")) * (1 - y) * (1 - ${Jr}(this.stats.def));return Math.max(1, Math.round(mitigated * taken / __dm));`
+      /if \(s\) return Math\.round\(e \* taken\);([\s\S]{0,420}?)const mitigated = \(e - this\.stats\.armor - this\.buffValue\("armor"\)\) \* \(1 - ([a-zA-Z_$][\w$]*)\) \* \(1 - ([a-zA-Z_$][\w$]*)\(this\.stats\.def\)\);\s*return Math\.max\(1, Math\.round\(mitigated \* taken\)\);/,
+      (_, mid, redVar, Jr) =>
+        `const __dm=Math.max(.1,globalThis.__RO_MOD?.get?.().defMult??1);if (s) return e<=0?0:Math.max(1,Math.round(e * taken / __dm));${mid}const mitigated = (e - this.stats.armor - this.buffValue("armor")) * (1 - ${redVar}) * (1 - ${Jr}(this.stats.def));return Math.max(1, Math.round(mitigated * taken / __dm));`
     )
   );
   out = results.at(-1).code;
