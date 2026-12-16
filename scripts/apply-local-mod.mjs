@@ -174,7 +174,7 @@ function patchMainBundle(code) {
       out,
       "遊戲資料表橋接",
       /LV\(\)\.catch\(/,
-      `globalThis.__RO_MOD_BRIDGE={cards:Zt,cardName:jt,stages:We,stageName:Th,materials:Ut,monsters:Xe,items:Ae,itemName:to,skills:we,jewelFw:fw,jewelSlots:h_,jewelSkills:Gr,jewelParse:na,jewelName:Yn,jewelText:yi,loadout:yg,classSkills:VE,basicForWtype:bj,isBasic:bn,chestItems:Rs,chestSlots:Hi,skillTypes:Gu,talents:It,jobChain:ao,tiers:dk};LV().catch(`
+      `globalThis.__RO_MOD_BRIDGE={cards:Zt,cardName:jt,stages:We,stageName:Th,materials:Ut,monsters:Xe,items:Ae,itemName:to,skills:we,jewelFw:fw,jewelSlots:h_,jewelSkills:Gr,jewelParse:na,jewelName:Yn,jewelText:yi,loadout:yg,classSkills:VE,basicForWtype:bj,isBasic:bn,chestItems:Rs,chestSlots:Hi,skillTypes:Gu,talents:It,jobChain:ao,tiers:dk,scripts:pt,arenaId:Ou,worldBossStage:typeof ANT_NEST_STAGE!=="undefined"?ANT_NEST_STAGE:"ant_nest",getGame:()=>W,getPace:()=>qc,setPace:p=>{try{oW(p)}catch{}},getDifficulty:()=>{try{return Nr()}catch{return null}},closeRun:()=>{try{W&&cl()}catch{}},returnToLobby:cid=>{try{ve("gameover"),ve("npc-dialog"),ve("skill-tip"),W&&cl(),cid&&os(cid)}catch{}},launchStage:async(cid,stageId,pace=1)=>{const c=st(cid);if(!c)return{ok:!1,reason:"no_char"};try{ve("gameover"),ve("npc-dialog"),ve("skill-tip")}catch{}if(W)try{cl()}catch{}const isWb=typeof ANT_NEST_STAGE!=="undefined"&&stageId===ANT_NEST_STAGE;let diff;if(isWb){try{const ep=await worldBossServer(),pid=worldBossPlayerId(),who={kind:"anon",id:pid,name:c.name,job:c.promotion??c.job},view=await askWorldBoss(ep,who);if(!view?.active||view.event?.result||view.event.endsAt<=view.now)return{ok:!1,reason:"wb_closed",view};armWorldBossRun(createWorldBossRun({endpoint:ep,pid,name:c.name,job:who.job,view})),diff={...An,bank:0,pace:typeof WORLD_BOSS_PACE!=="undefined"?WORLD_BOSS_PACE:2}}catch(err){return{ok:!1,reason:"wb_error",message:String(err)}}}else{const sc=pt[stageId];diff=sc?.arena?{...An,bank:0}:sc?.season?{...BT(Sn(Nr(),!0)),bank:0,pace}:{...Sn(Nr(),!0),bank:0,pace}}try{Ws()}catch{}await Zi(c,void 0,diff,stageId);if(W&&!W.script?.worldRun&&!W.isStory)try{oW(pace)}catch{}return{ok:!0}}};LV().catch(`
     )
   );
   out = results.at(-1).code;
@@ -314,6 +314,54 @@ function patchMainBundle(code) {
       "當前登入角色追蹤：登出清除",
       /document\.body\.classList\.remove\("in-lobby"\)/,
       `(globalThis.__RO_MOD?.setLoggedInCharId?.(""),document.body.classList.remove("in-lobby"))`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 16. 自動掛機：advance 心跳標記（供背景 Web Worker 判斷前景是否已暫停）
+  results.push(
+    applyReplace(
+      out,
+      "自動掛機：advance 心跳標記",
+      /advance\(([a-zA-Z_$][\w$]*),\s*([a-zA-Z_$][\w$]*)\s*=\s*1\)\s*\{/,
+      (_, sec, pace) =>
+        `advance(${sec},${pace}=1){globalThis.__RO_MOD?.markAdvance?.(this);`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 17. 自動掛機：場內走位 AI 掛鉤（僅在未定身且無手動按鍵/觸控時接手 movePath）
+  results.push(
+    applyReplace(
+      out,
+      "自動掛機：場內走位 AI 掛鉤",
+      /else if\(([a-zA-Z_$][\w$]*)>0\|\|([a-zA-Z_$][\w$]*)>0\)this\.movePath=null;else if\(this\.movePath\)\{/,
+      (_, hVar, fVar) =>
+        `else if(${hVar}>0||${fVar}>0)this.movePath=null;else if((globalThis.__RO_MOD?.tickAutoFarm?.(this,e),this.movePath)){`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 18. 自動掛機：略過掉寶展示彈窗（裝備／卡片已入袋，避免停在 reveal 狀態）
+  results.push(
+    applyReplace(
+      out,
+      "自動掛機：略過掉寶展示彈窗",
+      /onDrop:([a-zA-Z_$][\w$]*)=>([a-zA-Z_$][\w$]*)==null\?void 0:\2\.reveal\(\1,\(\)=>\{\(([a-zA-Z_$][\w$]*)==null\?void 0:\3\.state\)==="reveal"&&\(\3\.state="playing"\)\}\)/,
+      (_, T, yt, W) =>
+        `onDrop:${T}=>{if(globalThis.__RO_MOD?.shouldSkipDropReveal?.()){(${W}==null?void 0:${W}.state)==="reveal"&&(${W}.state="playing");return}return ${yt}==null?void 0:${yt}.reveal(${T},()=>{(${W}==null?void 0:${W}.state)==="reveal"&&(${W}.state="playing")})}`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 19. 自動掛機：結算完成回呼（存檔寫入後觸發自動重開，並略過待續彈窗）
+  results.push(
+    applyReplace(
+      out,
+      "自動掛機：結算完成回呼",
+      /([a-zA-Z_$][\w$]*)\(\),worldBossResultScreen\(([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)\),([a-zA-Z_$][\w$]*)&&([a-zA-Z_$][\w$]*)\(/,
+      (_, hFn, rGame, aWin, fEnd, qeFn) =>
+        `${hFn}(),worldBossResultScreen(${rGame},${aWin}),globalThis.__RO_MOD?.onAutoFarmRunOver?.(${rGame},${aWin},e),${fEnd}&&!globalThis.__RO_MOD?.isAutoFarmActive?.()&&${qeFn}(`
     )
   );
   out = results.at(-1).code;

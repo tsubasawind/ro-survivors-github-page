@@ -1,6 +1,7 @@
 (() => {
   const MOD_KEY = "ro-survivors.local-mod.cfg.v1";
   const AUTO_KEY = "ro-survivors.local-mod.auto.v1";
+  const FARM_KEY = "ro-survivors.local-mod.farm.v1";
   const BACKUP_KEY = "ro-survivors.local-mod.last-backup.v1";
   const CHARS_KEY = "ro-survivors.characters.v1";
   const ACCOUNT_KEY = "ro-survivors.account.v1";
@@ -872,6 +873,582 @@
     if (q.state !== "levelup" && typeof onDone === "function") onDone();
   }
 
+  const DEFAULT_FARM = {
+    stageId: "",
+    pace: 3,
+    moveMode: "chase",
+    kiteRange: 170,
+    pickupPriority: true,
+    pickupGems: true,
+    skipDropReveal: true,
+    bgWorker: true,
+    audioKeepAlive: true,
+    autoRestart: true,
+    restartOnDeath: true,
+    maxRuns: 0,
+    restartDelaySec: 2.5,
+  };
+
+  function loadFarmCfg() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(FARM_KEY) || "null");
+      if (!raw || typeof raw !== "object") return { ...DEFAULT_FARM };
+      const pace = raw.pace === 1 || raw.pace === 2 || raw.pace === 3 ? raw.pace : 3;
+      const moveMode = raw.moveMode === "kite" || raw.moveMode === "stand" ? raw.moveMode : "chase";
+      return {
+        stageId: typeof raw.stageId === "string" ? raw.stageId : "",
+        pace,
+        moveMode,
+        kiteRange: Math.round(clampNum(raw.kiteRange, 80, 360, 170)),
+        pickupPriority: raw.pickupPriority !== false,
+        pickupGems: raw.pickupGems !== false,
+        skipDropReveal: raw.skipDropReveal !== false,
+        bgWorker: raw.bgWorker !== false,
+        audioKeepAlive: raw.audioKeepAlive !== false,
+        autoRestart: raw.autoRestart !== false,
+        restartOnDeath: raw.restartOnDeath !== false,
+        maxRuns: Math.floor(clampNum(raw.maxRuns, 0, 9999, 0)),
+        restartDelaySec: Number(clampNum(raw.restartDelaySec, 1, 30, 2.5).toFixed(1)),
+      };
+    } catch {
+      return { ...DEFAULT_FARM };
+    }
+  }
+
+  let farmCfg = loadFarmCfg();
+
+  function saveFarmCfg(patch) {
+    farmCfg = { ...DEFAULT_FARM, ...farmCfg, ...(patch || {}) };
+    try {
+      localStorage.setItem(FARM_KEY, JSON.stringify(farmCfg));
+    } catch {}
+    return farmCfg;
+  }
+
+  const farmRuntime = {
+    running: false,
+    phase: "idle",
+    phaseNote: "待機中",
+    charId: "",
+    stageId: "",
+    runsDone: 0,
+    totalKills: 0,
+    currentRunKills: 0,
+    startedAt: 0,
+    lastAdvanceAt: 0,
+    lastAiTickAt: 0,
+    detourSign: 1,
+    stuck: { x: 0, y: 0, at: 0, detourUntil: 0, tx: 0, ty: 0 },
+    restartTimer: 0,
+    worker: null,
+    workerUrl: "",
+    fallbackTimer: 0,
+    uiTimer: 0,
+    audioCtx: null,
+    audioOsc: null,
+    audioGain: null,
+  };
+
+  function getFarmStageEntries() {
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    const list = [];
+    const seen = new Set();
+    if (bridge && Array.isArray(bridge.stages)) {
+      for (const s of bridge.stages) {
+        if (!s || !s.id || s.storyOnly || !s.map || seen.has(s.id)) continue;
+        seen.add(s.id);
+        let name = s.name || s.id;
+        try {
+          if (typeof bridge.stageName === "function") name = bridge.stageName(s.id) || name;
+        } catch {}
+        let mvpText = "";
+        if (s.mvp && bridge.monsters && bridge.monsters[s.mvp]) {
+          mvpText = bridge.monsters[s.mvp].name || s.mvp;
+        }
+        const tag = s.season ? "活動" : ("T" + (s.tier || 1) + (s.levels ? " Lv." + s.levels : ""));
+        list.push({
+          id: s.id,
+          group: s.season ? "season" : "normal",
+          name,
+          label: `[${tag}] ${name}${mvpText ? " · " + mvpText : ""}`,
+          mvp: mvpText,
+          levels: s.levels || "",
+        });
+      }
+    }
+    const arenaId = bridge && bridge.arenaId ? bridge.arenaId : "";
+    if (arenaId && !seen.has(arenaId)) {
+      seen.add(arenaId);
+      const sc = bridge && bridge.scripts ? bridge.scripts[arenaId] : null;
+      const bossCount = sc && Array.isArray(sc.bosses) ? sc.bosses.length : 0;
+      list.push({
+        id: arenaId,
+        group: "special",
+        name: "全 MVP 挑戰副本 (Ms008)",
+        label: `[特殊·全MVP] 全 MVP 挑戰副本${bossCount ? " (" + bossCount + " 隻頭目)" : ""}`,
+        mvp: "全部 MVP / Mini",
+        levels: "成就刷怪推薦",
+      });
+    }
+    const wbId = bridge && bridge.worldBossStage ? bridge.worldBossStage : "ant_nest";
+    if (wbId && !seen.has(wbId)) {
+      seen.add(wbId);
+      list.push({
+        id: wbId,
+        group: "worldboss",
+        name: "世界王：蟻穴 (蟻后 Maya)",
+        label: "[世界王·手動選取] 蟻穴（蟻后 Maya · 活動結束自動停掛）",
+        mvp: "Maya",
+        levels: "固定標準難度 / 2x",
+      });
+    }
+    return list;
+  }
+
+  function resolveFarmStageId(entries) {
+    const list = entries || getFarmStageEntries();
+    if (farmCfg.stageId && list.some((e) => e.id === farmCfg.stageId)) return farmCfg.stageId;
+    const firstNormal = list.find((e) => e.group !== "worldboss") || list[0];
+    return firstNormal ? firstNormal.id : "";
+  }
+
+  function startAudioKeepAlive() {
+    if (!farmCfg.audioKeepAlive || farmRuntime.audioCtx) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      const ctx = new AC();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = 18;
+      gain.gain.value = 0.00001;
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      if (ctx.state === "suspended") ctx.resume().catch(() => {});
+      farmRuntime.audioCtx = ctx;
+      farmRuntime.audioOsc = osc;
+      farmRuntime.audioGain = gain;
+    } catch {}
+  }
+
+  function stopAudioKeepAlive() {
+    try { farmRuntime.audioOsc && farmRuntime.audioOsc.stop(); } catch {}
+    try { farmRuntime.audioOsc && farmRuntime.audioOsc.disconnect(); } catch {}
+    try { farmRuntime.audioGain && farmRuntime.audioGain.disconnect(); } catch {}
+    try { farmRuntime.audioCtx && farmRuntime.audioCtx.close(); } catch {}
+    farmRuntime.audioCtx = null;
+    farmRuntime.audioOsc = null;
+    farmRuntime.audioGain = null;
+  }
+
+  function pumpBackgroundGameStep() {
+    if (!farmRuntime.running || !farmCfg.bgWorker) return;
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    const g = (bridge && typeof bridge.getGame === "function" ? bridge.getGame() : null) || activeGame;
+    if (!g) return;
+    if (g.state === "reveal" && farmCfg.skipDropReveal) {
+      g.state = "playing";
+    }
+    if (g.state !== "playing") return;
+    const now = performance.now();
+    const gap = now - farmRuntime.lastAdvanceAt;
+    if (gap < 120) return;
+    const dt = Math.min(0.08, Math.max(0.016, gap / 1000));
+    const pace = g.script && g.script.worldRun ? 2 : (g.isStory ? 1 : (farmCfg.pace || 1));
+    try {
+      g.advance(dt, pace);
+    } catch {}
+  }
+
+  function startFarmWorker() {
+    stopFarmWorker();
+    if (!farmCfg.bgWorker) return;
+    try {
+      const src = "let id=setInterval(()=>postMessage(1),50);onmessage=e=>{if(e.data==='stop'){clearInterval(id);close();}};";
+      const blob = new Blob([src], { type: "application/javascript" });
+      const url = URL.createObjectURL(blob);
+      const w = new Worker(url);
+      w.onmessage = () => pumpBackgroundGameStep();
+      w.onerror = () => {
+        stopFarmWorker();
+        farmRuntime.fallbackTimer = window.setInterval(pumpBackgroundGameStep, 80);
+      };
+      farmRuntime.worker = w;
+      farmRuntime.workerUrl = url;
+    } catch {
+      farmRuntime.fallbackTimer = window.setInterval(pumpBackgroundGameStep, 80);
+    }
+  }
+
+  function stopFarmWorker() {
+    if (farmRuntime.worker) {
+      try { farmRuntime.worker.postMessage("stop"); } catch {}
+      try { farmRuntime.worker.terminate(); } catch {}
+      farmRuntime.worker = null;
+    }
+    if (farmRuntime.workerUrl) {
+      try { URL.revokeObjectURL(farmRuntime.workerUrl); } catch {}
+      farmRuntime.workerUrl = "";
+    }
+    if (farmRuntime.fallbackTimer) {
+      clearInterval(farmRuntime.fallbackTimer);
+      farmRuntime.fallbackTimer = 0;
+    }
+  }
+
+  function updateFarmLiveDom() {
+    if (!panelEl || panelEl.hidden) return;
+    const badge = panelEl.querySelector("#rm-farm-head-badge");
+    if (badge) badge.style.display = farmRuntime.running ? "inline-flex" : "none";
+    if (activeTab !== "farm") return;
+    const elState = panelEl.querySelector("#rm-farm-stat-phase");
+    const elRuns = panelEl.querySelector("#rm-farm-stat-runs");
+    const elKills = panelEl.querySelector("#rm-farm-stat-kills");
+    const elElapsed = panelEl.querySelector("#rm-farm-stat-elapsed");
+    if (elState) elState.textContent = farmRuntime.phaseNote;
+    if (elRuns) elRuns.textContent = farmCfg.maxRuns > 0 ? `${farmRuntime.runsDone} / ${farmCfg.maxRuns}` : `${farmRuntime.runsDone} 場`;
+    if (elKills) elKills.textContent = `${farmRuntime.totalKills + farmRuntime.currentRunKills}`;
+    if (elElapsed) {
+      if (farmRuntime.running && farmRuntime.startedAt > 0) {
+        const sec = Math.max(0, Math.floor((Date.now() - farmRuntime.startedAt) / 1000));
+        const h = Math.floor(sec / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        const s = sec % 60;
+        elElapsed.textContent = (h > 0 ? String(h).padStart(2, "0") + ":" : "") + String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+      } else {
+        elElapsed.textContent = "--:--";
+      }
+    }
+  }
+
+  function startFarmUiTimer() {
+    if (farmRuntime.uiTimer) clearInterval(farmRuntime.uiTimer);
+    farmRuntime.uiTimer = window.setInterval(updateFarmLiveDom, 1000);
+  }
+
+  function stopFarmUiTimer() {
+    if (farmRuntime.uiTimer) {
+      clearInterval(farmRuntime.uiTimer);
+      farmRuntime.uiTimer = 0;
+    }
+  }
+
+  function stopAutoFarm(reason) {
+    if (farmRuntime.restartTimer) {
+      clearTimeout(farmRuntime.restartTimer);
+      farmRuntime.restartTimer = 0;
+    }
+    farmRuntime.running = false;
+    farmRuntime.phase = "idle";
+    farmRuntime.phaseNote = reason || "已停止掛機";
+    farmRuntime.currentRunKills = 0;
+    stopFarmWorker();
+    stopAudioKeepAlive();
+    stopFarmUiTimer();
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    const g = (bridge && typeof bridge.getGame === "function" ? bridge.getGame() : null) || activeGame;
+    if (g && g.movePath) g.movePath = null;
+    if (panelEl && !panelEl.hidden) renderPanel();
+  }
+
+  async function launchNextFarmRun() {
+    if (!farmRuntime.running) return;
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    if (!bridge || typeof bridge.launchStage !== "function") {
+      stopAutoFarm("找不到遊戲啟動橋接，請確認遊戲已完全載入。");
+      return;
+    }
+    farmRuntime.phase = "launching";
+    farmRuntime.phaseNote = "正在載入副本…";
+    farmRuntime.currentRunKills = 0;
+    farmRuntime.stuck = { x: 0, y: 0, at: 0, detourUntil: 0, tx: 0, ty: 0 };
+    updateFarmLiveDom();
+    try {
+      const res = await bridge.launchStage(farmRuntime.charId, farmRuntime.stageId, farmCfg.pace);
+      if (!farmRuntime.running) return;
+      if (!res || !res.ok) {
+        if (res && res.reason === "wb_closed") {
+          stopAutoFarm("世界王活動未開放或已被擊敗，已自動停止掛機。");
+        } else if (res && res.reason === "wb_error") {
+          stopAutoFarm("世界王伺服器連線失敗，已停止掛機。");
+        } else if (res && res.reason === "no_char") {
+          stopAutoFarm("找不到指定角色，已停止掛機。");
+        } else {
+          stopAutoFarm("啟動副本失敗，已停止掛機。");
+        }
+        return;
+      }
+      farmRuntime.phase = "playing";
+      farmRuntime.phaseNote = `掛機中 · 第 ${farmRuntime.runsDone + 1} 場`;
+      farmRuntime.lastAdvanceAt = performance.now();
+      updateFarmLiveDom();
+    } catch (err) {
+      stopAutoFarm("啟動副本發生例外：" + (err && err.message ? err.message : String(err)));
+    }
+  }
+
+  async function startAutoFarm() {
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    if (!bridge || typeof bridge.launchStage !== "function") {
+      setStatus("遊戲尚未載入完成，請等進入畫面後再開始自動掛機。");
+      return;
+    }
+    const chars = readJson(CHARS_KEY, []);
+    const targetCharId = selectedCharId || loggedInCharId || (chars[0] && chars[0].id) || "";
+    const ch = chars.find((c) => c.id === targetCharId);
+    if (!ch) {
+      setStatus("找不到可用角色，請先建立並登入角色。");
+      return;
+    }
+    const entries = getFarmStageEntries();
+    const targetStageId = resolveFarmStageId(entries);
+    if (!targetStageId) {
+      setStatus("尚未讀到副本清單，請先進入遊戲主選單或大廳。");
+      return;
+    }
+    saveFarmCfg({ stageId: targetStageId });
+    if (farmRuntime.restartTimer) {
+      clearTimeout(farmRuntime.restartTimer);
+      farmRuntime.restartTimer = 0;
+    }
+    farmRuntime.running = true;
+    farmRuntime.charId = ch.id;
+    farmRuntime.stageId = targetStageId;
+    farmRuntime.runsDone = 0;
+    farmRuntime.totalKills = 0;
+    farmRuntime.currentRunKills = 0;
+    farmRuntime.startedAt = Date.now();
+    farmRuntime.lastAdvanceAt = performance.now();
+    farmRuntime.lastAiTickAt = 0;
+    farmRuntime.stuck = { x: 0, y: 0, at: 0, detourUntil: 0, tx: 0, ty: 0 };
+
+    startAudioKeepAlive();
+    startFarmWorker();
+    startFarmUiTimer();
+
+    const curGame = typeof bridge.getGame === "function" ? bridge.getGame() : activeGame;
+    if (curGame && curGame.state === "playing" && curGame.stageId === targetStageId && (!runChar || runChar.id === ch.id)) {
+      if (!curGame.script?.worldRun && !curGame.isStory) {
+        try { bridge.setPace(farmCfg.pace); } catch {}
+      }
+      farmRuntime.phase = "playing";
+      farmRuntime.phaseNote = "掛機中 · 第 1 場（原地接管）";
+      renderPanel();
+      return;
+    }
+    farmRuntime.phase = "launching";
+    farmRuntime.phaseNote = "正在啟動副本…";
+    renderPanel();
+    await launchNextFarmRun();
+    if (panelEl && !panelEl.hidden) renderPanel();
+  }
+
+  function onAutoFarmRunOver(game, win, abandoned) {
+    if (!farmRuntime.running) return;
+    if (abandoned) {
+      stopAutoFarm("偵測到手動放棄，已自動停止掛機。");
+      return;
+    }
+    farmRuntime.runsDone += 1;
+    farmRuntime.totalKills += Number(game && game.kills) || 0;
+    farmRuntime.currentRunKills = 0;
+
+    if (game && game.wbRun && (game.wbRun.ended === "defeated" || game.wbRun.ended === "escaped")) {
+      stopAutoFarm(game.wbRun.ended === "defeated" ? "世界王已被擊敗，已自動停止掛機。" : "世界王活動時間結束，已自動停止掛機。");
+      return;
+    }
+    if (!win && !farmCfg.restartOnDeath) {
+      stopAutoFarm(`第 ${farmRuntime.runsDone} 場陣亡，依設定停止掛機。`);
+      return;
+    }
+    if (farmCfg.maxRuns > 0 && farmRuntime.runsDone >= farmCfg.maxRuns) {
+      stopAutoFarm(`已完成預定 ${farmRuntime.runsDone} 場掛機（累計擊殺 ${farmRuntime.totalKills}）。`);
+      return;
+    }
+    if (!farmCfg.autoRestart) {
+      stopAutoFarm(`已完成第 ${farmRuntime.runsDone} 場（未勾選自動循環重開）。`);
+      return;
+    }
+
+    const delayMs = Math.round(clampNum(farmCfg.restartDelaySec, 1, 30, 2.5) * 1000);
+    farmRuntime.phase = "waiting";
+    farmRuntime.phaseNote = `第 ${farmRuntime.runsDone} 場結束（${win ? "通關" : "陣亡"}），${(delayMs / 1000).toFixed(1)} 秒後重開…`;
+    updateFarmLiveDom();
+    if (farmRuntime.restartTimer) clearTimeout(farmRuntime.restartTimer);
+    farmRuntime.restartTimer = window.setTimeout(() => {
+      farmRuntime.restartTimer = 0;
+      void launchNextFarmRun();
+    }, delayMs);
+  }
+
+  function tickAutoFarm(game) {
+    if (!farmRuntime.running || !game || game.state !== "playing" || !game.player) return;
+    activeGame = game;
+    farmRuntime.currentRunKills = game.kills || 0;
+    const now = performance.now();
+    if (now - farmRuntime.lastAiTickAt < 110) return;
+    farmRuntime.lastAiTickAt = now;
+
+    const px = game.player.x;
+    const py = game.player.y;
+    const st = farmRuntime.stuck;
+
+    if (st.detourUntil > now) {
+      game.movePath = [{ x: st.tx, y: st.ty }];
+      return;
+    }
+
+    const pickups = Array.isArray(game.pickups) ? game.pickups : [];
+    const enemies = Array.isArray(game.enemies) ? game.enemies : [];
+    const maxHp = (game.stats && game.stats.maxHp) || 100;
+    const curHp = game.player.hp ?? maxHp;
+    const lowHp = curHp < maxHp * 0.7;
+    const chestCost = typeof game.chestCost === "function" ? game.chestCost() : 999999;
+    const canAffordChest = (game.zeny || 0) >= chestCost;
+
+    let wantTarget = null;
+
+    // 1. 最高優先：撿取重要掉落物與開得起的寶箱
+    if (farmCfg.pickupPriority && pickups.length) {
+      let hasLockedChest = false;
+      if (!canAffordChest) {
+        for (let i = 0; i < pickups.length; i++) {
+          const pk = pickups[i];
+          if (pk && !pk.dead && pk.kind === "chest") { hasLockedChest = true; break; }
+        }
+      }
+      let bestScore = -1e12;
+      for (let i = 0; i < pickups.length; i++) {
+        const pk = pickups[i];
+        if (!pk || pk.dead || pk.kind === "mystery") continue;
+        let basePrio = 0;
+        if (pk.kind === "card" || pk.kind === "egg" || pk.kind === "loot" || pk.kind === "ball" || pk.kind === "drop") basePrio = 5000;
+        else if (pk.kind === "chest" && canAffordChest) basePrio = 4600;
+        else if (pk.kind === "magnet") basePrio = 4200;
+        else if (pk.kind === "meat" && lowHp) basePrio = 4400;
+        else if (pk.kind === "zeny" && hasLockedChest) basePrio = 2600;
+        else continue;
+        const dx = pk.x - px;
+        const dy = pk.y - py;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 1400) continue;
+        const sc = basePrio - dist;
+        if (sc > bestScore) {
+          bestScore = sc;
+          wantTarget = { x: pk.x, y: pk.y };
+        }
+      }
+    }
+
+    // 2. 無重要掉落物時，依走位模式尋怪或吸經驗球
+    if (!wantTarget) {
+      let nearest = null;
+      let nearestDist = Infinity;
+      let threatX = 0;
+      let threatY = 0;
+      let threatCount = 0;
+      const kiteR = farmCfg.kiteRange || 170;
+
+      for (let i = 0; i < enemies.length; i++) {
+        const en = enemies[i];
+        if (!en || en.dead || en.removed || (en.hp !== undefined && en.hp <= 0)) continue;
+        const dx = en.x - px;
+        const dy = en.y - py;
+        const d = Math.hypot(dx, dy);
+        const effD = en.def && en.def.boss ? d * 0.8 : d;
+        if (effD < nearestDist) {
+          nearestDist = effD;
+          nearest = { x: en.x, y: en.y, dist: d };
+        }
+        if (d < kiteR * 1.15 && d > 1) {
+          const w = (kiteR * 1.15 - d) / (kiteR * 1.15);
+          threatX += (dx / d) * w;
+          threatY += (dy / d) * w;
+          threatCount++;
+        }
+      }
+
+      if (farmCfg.moveMode === "stand") {
+        if (farmCfg.pickupGems && pickups.length) {
+          let bestGem = null;
+          let bestD = 180;
+          for (let i = 0; i < pickups.length; i++) {
+            const pk = pickups[i];
+            if (!pk || pk.dead || (pk.kind !== "gem" && pk.kind !== "zeny")) continue;
+            const d = Math.hypot(pk.x - px, pk.y - py);
+            if (d > 14 && d < bestD) { bestD = d; bestGem = pk; }
+          }
+          if (bestGem) wantTarget = { x: bestGem.x, y: bestGem.y };
+        }
+      } else if (farmCfg.moveMode === "kite") {
+        if (nearest && nearest.dist < kiteR * 0.78 && threatCount > 0) {
+          const mag = Math.hypot(threatX, threatY) || 1;
+          wantTarget = { x: px - (threatX / mag) * 120, y: py - (threatY / mag) * 120 };
+        } else if (nearest && nearest.dist > kiteR * 1.35) {
+          wantTarget = { x: nearest.x, y: nearest.y };
+        } else if (farmCfg.pickupGems && pickups.length) {
+          let bestGem = null;
+          let bestD = 420;
+          for (let i = 0; i < pickups.length; i++) {
+            const pk = pickups[i];
+            if (!pk || pk.dead || (pk.kind !== "gem" && pk.kind !== "zeny")) continue;
+            const d = Math.hypot(pk.x - px, pk.y - py);
+            if (d > 14 && d < bestD) { bestD = d; bestGem = pk; }
+          }
+          if (bestGem) wantTarget = { x: bestGem.x, y: bestGem.y };
+        }
+      } else {
+        // chase：主動貼怪，空檔吸經驗球
+        if (nearest) {
+          if (nearest.dist > 52) {
+            wantTarget = { x: nearest.x, y: nearest.y };
+          } else {
+            const ang = Math.atan2(py - nearest.y, px - nearest.x) + 0.65;
+            wantTarget = { x: nearest.x + Math.cos(ang) * 44, y: nearest.y + Math.sin(ang) * 44 };
+          }
+        } else if (farmCfg.pickupGems && pickups.length) {
+          let bestGem = null;
+          let bestD = 600;
+          for (let i = 0; i < pickups.length; i++) {
+            const pk = pickups[i];
+            if (!pk || pk.dead || (pk.kind !== "gem" && pk.kind !== "zeny")) continue;
+            const d = Math.hypot(pk.x - px, pk.y - py);
+            if (d > 14 && d < bestD) { bestD = d; bestGem = pk; }
+          }
+          if (bestGem) wantTarget = { x: bestGem.x, y: bestGem.y };
+        }
+      }
+    }
+
+    if (!wantTarget) {
+      game.movePath = null;
+      st.at = 0;
+      return;
+    }
+
+    // 防卡牆檢測：連續 0.9 秒意圖移動但幾乎沒位移時，側向繞行 0.7 秒
+    if (!st.at) {
+      st.x = px; st.y = py; st.at = now;
+    } else if (now - st.at > 900) {
+      const moved = Math.hypot(px - st.x, py - st.y);
+      st.x = px; st.y = py; st.at = now;
+      if (moved < 8) {
+        const baseAng = Math.atan2(wantTarget.y - py, wantTarget.x - px);
+        const turnAng = baseAng + (Math.PI * 0.55) * farmRuntime.detourSign;
+        farmRuntime.detourSign *= -1;
+        st.tx = px + Math.cos(turnAng) * 130;
+        st.ty = py + Math.sin(turnAng) * 130;
+        st.detourUntil = now + 700;
+        game.movePath = [{ x: st.tx, y: st.ty }];
+        return;
+      }
+    }
+
+    game.movePath = [wantTarget];
+  }
+
   const api = {
     get: () => cfg,
     set: (patch) => {
@@ -945,6 +1522,14 @@
       return !!(p && p.chestEnabled);
     },
     handleChest: (q, hand, onDone) => handleChest(q, hand, onDone),
+    markAdvance: (g) => {
+      if (g && typeof g === "object") activeGame = g;
+      farmRuntime.lastAdvanceAt = performance.now();
+    },
+    tickAutoFarm: (g, dt) => tickAutoFarm(g, dt),
+    shouldSkipDropReveal: () => !!(farmRuntime.running && farmCfg.skipDropReveal),
+    onAutoFarmRunOver: (g, win, abandoned) => onAutoFarmRunOver(g, win, abandoned),
+    isAutoFarmActive: () => !!farmRuntime.running,
     getBonusStat: (charObj) => {
       const target = charObj || activeChar;
       const charVal = Math.floor(Number(target && target._modBonusStat) || 0);
@@ -1124,6 +1709,9 @@
       "#ro-local-mod .rm-tag.inf{background:rgba(52,211,153,.18);color:#a7f3d0}",
       "#ro-local-mod .rm-muted{color:#94a3b8;font-size:11px}",
       "#ro-local-mod .rm-msg{padding:7px 10px;border-radius:6px;background:rgba(34,197,94,.16);border:1px solid rgba(34,197,94,.35);color:#bbf7d0;font-size:12px}",
+      "#ro-local-mod .rm-warn-box{padding:7px 10px;border-radius:6px;background:rgba(245,158,11,.14);border:1px solid rgba(245,158,11,.38);color:#fde68a;font-size:11px}",
+      "#ro-local-mod .rm-farm-badge{display:inline-flex;align-items:center;gap:5px;font-size:11px;padding:1px 7px;border-radius:99px;background:rgba(34,197,94,.22);border:1px solid rgba(34,197,94,.5);color:#86efac}",
+      "#ro-local-mod .rm-farm-dot{width:6px;height:6px;border-radius:50%;background:#4ade80}",
       "#ro-local-mod .rm-reload-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 12px;background:rgba(245,158,11,.16);border-bottom:1px solid rgba(245,158,11,.38);color:#fde68a;font-size:12px;flex-wrap:wrap}",
     ].join("");
     document.head.appendChild(style);
@@ -2178,6 +2766,117 @@
     `;
   }
 
+  function renderFarmTab() {
+    const chars = readJson(CHARS_KEY, []);
+    if (!chars.length) return `<div class="rm-muted">尚無角色資料，請先建立並登入一個角色。</div>`;
+    if (!selectedCharId || !chars.some((c) => c.id === selectedCharId)) {
+      selectedCharId = (loggedInCharId && chars.some((c) => c.id === loggedInCharId)) ? loggedInCharId : chars[0].id;
+    }
+    const ch = chars.find((c) => c.id === selectedCharId) || chars[0];
+    const entries = getFarmStageEntries();
+    const selStageId = resolveFarmStageId(entries);
+    const curStage = entries.find((e) => e.id === selStageId);
+    const plan = getCharAutoPlan(ch);
+    const missingAuto = !plan.enabled || !plan.chestEnabled;
+
+    const normalList = entries.filter((e) => e.group === "normal");
+    const seasonList = entries.filter((e) => e.group === "season");
+    const specialList = entries.filter((e) => e.group === "special");
+    const wbList = entries.filter((e) => e.group === "worldboss");
+
+    const optGroup = (label, arr) =>
+      arr.length
+        ? `<optgroup label="${esc(label)}">${arr.map((e) => `<option value="${esc(e.id)}" ${e.id === selStageId ? "selected" : ""}>${esc(e.label)}</option>`).join("")}</optgroup>`
+        : "";
+
+    const elapsedStr = (() => {
+      if (!farmRuntime.running || !farmRuntime.startedAt) return "--:--";
+      const sec = Math.max(0, Math.floor((Date.now() - farmRuntime.startedAt) / 1000));
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      const s = sec % 60;
+      return (h > 0 ? String(h).padStart(2, "0") + ":" : "") + String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+    })();
+
+    return `
+      <div class="rm-group">
+        <div class="rm-row">
+          <div class="rm-sec">自動掛機控制台</div>
+          <span class="rm-tag ${farmRuntime.running ? "inf" : ""}" id="rm-farm-stat-phase">${esc(farmRuntime.phaseNote)}</span>
+        </div>
+        <div class="rm-grid6">
+          <div class="rm-stat"><span class="rm-muted">已完成場數</span><b id="rm-farm-stat-runs">${farmCfg.maxRuns > 0 ? `${farmRuntime.runsDone} / ${farmCfg.maxRuns}` : `${farmRuntime.runsDone} 場`}</b></div>
+          <div class="rm-stat"><span class="rm-muted">累計擊殺</span><b id="rm-farm-stat-kills">${farmRuntime.totalKills + farmRuntime.currentRunKills}</b></div>
+          <div class="rm-stat"><span class="rm-muted">已掛時間</span><b id="rm-farm-stat-elapsed">${elapsedStr}</b></div>
+        </div>
+        <div class="rm-row" style="gap:6px">
+          ${farmRuntime.running
+            ? `<button type="button" class="rm-btn danger" id="rm-farm-stop" style="flex:1">停止自動掛機（原地交回操作）</button>
+               <button type="button" class="rm-btn sub" id="rm-farm-stop-lobby">停止並回大廳</button>`
+            : `<button type="button" class="rm-btn" id="rm-farm-start" style="flex:1">開始自動掛機</button>`}
+        </div>
+        ${missingAuto ? `<div class="rm-warn-box">提醒：此角色目前尚未開啟「${!plan.enabled && !plan.chestEnabled ? "自動選卡與自動開寶箱" : !plan.enabled ? "自動選卡" : "自動開寶箱"}」。建議先到「自動選卡」分頁開啟，否則掛機升級或開箱時會暫停等待手動選擇。</div>` : ""}
+      </div>
+
+      <div class="rm-group">
+        <div class="rm-sec">角色與掛機副本（隨遊戲更新自動讀取）</div>
+        <div class="rm-row">
+          <span style="min-width:60px">掛機角色</span>
+          <select id="rm-farm-char" style="flex:1" ${farmRuntime.running ? "disabled" : ""}>
+            ${chars.map((c) => `<option value="${esc(c.id)}" ${c.id === ch.id ? "selected" : ""}>${c.id === loggedInCharId ? "[登入中] " : ""}${esc(c.name)} · Lv.${c.level} (${esc(c.advancedJob || c.promotion || c.job)})</option>`).join("")}
+          </select>
+        </div>
+        <div class="rm-row">
+          <span style="min-width:60px">目標副本</span>
+          <select id="rm-farm-stage" style="flex:1" ${farmRuntime.running ? "disabled" : ""}>
+            ${optGroup("一般副本（依等級）", normalList)}
+            ${optGroup("活動副本", seasonList)}
+            ${optGroup("特殊挑戰副本（刷全 MVP 成就推薦）", specialList)}
+            ${optGroup("世界王（需手動選取 · 活動結束自動停掛）", wbList)}
+          </select>
+        </div>
+        ${curStage && curStage.group === "special" ? `<div class="rm-muted">全 MVP 挑戰副本：前 45 秒刷波利開 1 z 寶箱，1 分鐘後全場所有 MVP / Mini 同時登場，可直接掛機解 MVP 擊殺成就（本關無一般裝備掉落與角色經驗）。</div>` : ""}
+        ${curStage && curStage.group === "worldboss" ? `<div class="rm-warn-box">世界王模式：進場前會先檢查全服活動是否開放，固定標準難度與 2 倍速；若活動結束或蟻后已被全服擊敗，會自動安全停止掛機。</div>` : ""}
+        <div class="rm-row">
+          <span>場內戰鬥速率（保留原難度滑桿，不影響掉率）</span>
+          <div class="rm-row" style="gap:4px">
+            ${[1, 2, 3].map((p) => `<button type="button" class="rm-btn xs ${farmCfg.pace === p ? "" : "sub"}" data-farm-pace="${p}">${p}x</button>`).join("")}
+          </div>
+        </div>
+      </div>
+
+      <div class="rm-group">
+        <div class="rm-sec">場內走位 AI 與拾取策略</div>
+        <div class="rm-row">
+          <span>走位模式</span>
+          <div class="rm-row" style="gap:4px">
+            <button type="button" class="rm-btn xs ${farmCfg.moveMode === "chase" ? "" : "sub"}" data-farm-move="chase">主動貼怪（近戰/坦）</button>
+            <button type="button" class="rm-btn xs ${farmCfg.moveMode === "kite" ? "" : "sub"}" data-farm-move="kite">遠距風箏（弓/法）</button>
+            <button type="button" class="rm-btn xs ${farmCfg.moveMode === "stand" ? "" : "sub"}" data-farm-move="stand">原地站樁（只撿寶）</button>
+          </div>
+        </div>
+        ${farmCfg.moveMode === "kite" ? `<div class="rm-row"><span>風箏保持距離 (px)</span><input type="number" id="rm-farm-kite" min="80" max="360" step="10" value="${farmCfg.kiteRange}"></div>` : ""}
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="pickupPriority" ${farmCfg.pickupPriority ? "checked" : ""}> 優先自動撿取：寶箱（錢夠才撿）、裝備、卡片、寵物蛋、扭蛋、磁鐵、低血補肉</label>
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="pickupGems" ${farmCfg.pickupGems ? "checked" : ""}> 空檔順路吸經驗球與金幣（加速升等與湊寶箱錢）</label>
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="skipDropReveal" ${farmCfg.skipDropReveal ? "checked" : ""}> 自動略過掉寶展示彈窗（裝備／卡片照常入袋，不中斷掛機）</label>
+        <div class="rm-muted">掛機中隨時按 WASD / 方向鍵都可立即接管走位，放開按鍵後自動恢復 AI 尋怪。</div>
+      </div>
+
+      <div class="rm-group">
+        <div class="rm-sec">背景防暫停與自動循環</div>
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="bgWorker" ${farmCfg.bgWorker ? "checked" : ""}> Web Worker 背景持續步進（切換去剪片不暫停，回前景不重複加速）</label>
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="audioKeepAlive" ${farmCfg.audioKeepAlive ? "checked" : ""}> 靜音 WebAudio 防休眠保活（防止 Chrome/Edge 凍結背景分頁）</label>
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="autoRestart" ${farmCfg.autoRestart ? "checked" : ""}> 結算完成後自動重開下一場</label>
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="restartOnDeath" ${farmCfg.restartOnDeath ? "checked" : ""}> 意外陣亡時也自動重開（取消則陣亡即停掛）</label>
+        <div class="rm-row">
+          <label class="rm-row" style="gap:6px">目標場數（0＝無限）<input type="number" id="rm-farm-maxruns" min="0" max="9999" value="${farmCfg.maxRuns}" style="width:74px"></label>
+          <label class="rm-row" style="gap:6px">結算重開延遲 (秒)<input type="number" id="rm-farm-delay" min="1" max="30" step="0.5" value="${farmCfg.restartDelaySec}" style="width:68px"></label>
+        </div>
+        <div class="rm-muted">邊剪片掛機建議：把遊戲開在「獨立瀏覽器視窗」不要按最小化（直接被剪片軟體蓋在後面即可），Chrome 就完全不會凍結畫面與掛機心跳。</div>
+      </div>
+    `;
+  }
+
   function renderPanel(opts) {
     if (!panelEl) return;
     const resetScroll = !!(opts && opts.resetScroll);
@@ -2194,15 +2893,17 @@
     const tabs = [
       ["live", "即時金手指"],
       ["auto", "自動選卡"],
+      ["farm", "自動掛機"],
       ["char", "角色與塔點"],
       ["gear", "身上裝備"],
       ["spawn", "新增裝備"],
-      ["acc", "資源／寶石／卡片"],
+      ["acc", "資源／寶石／卡"],
       ["transfer", "存檔與還原"],
     ];
     let bodyHtml = "";
     if (activeTab === "live") bodyHtml = renderLiveTab();
     else if (activeTab === "auto") bodyHtml = renderAutoTab();
+    else if (activeTab === "farm") bodyHtml = renderFarmTab();
     else if (activeTab === "char") bodyHtml = renderCharTab();
     else if (activeTab === "gear") bodyHtml = renderGearTab();
     else if (activeTab === "spawn") bodyHtml = renderSpawnTab();
@@ -2218,7 +2919,7 @@
 
     panelEl.innerHTML = `
       <div class="rm-head" id="rm-drag-head" title="按住標題列可拖曳移動">
-        <div class="rm-title">RO 單機修改面板 <span class="rm-kbd">按住拖曳 · F9 / Esc 關閉</span></div>
+        <div class="rm-title">RO 單機修改面板 <span class="rm-farm-badge" id="rm-farm-head-badge" style="display:${farmRuntime.running ? "inline-flex" : "none"}"><span class="rm-farm-dot"></span>掛機中</span> <span class="rm-kbd">按住拖曳 · F9 / Esc 關閉</span></div>
         <button type="button" class="rm-btn xs sub" id="rm-close">關閉</button>
       </div>
       <div class="rm-tabs">
@@ -2434,6 +3135,76 @@
           plan.chests[slot] = { ...(plan.chests[slot] || { item: "", max: 0 }), max: val };
         }, "已儲存寶箱上限設定。");
       });
+    });
+
+    // 自動掛機分頁事件（即時生效，不需重整）
+    panelEl.querySelector("#rm-farm-start")?.addEventListener("click", () => {
+      void startAutoFarm();
+    });
+    panelEl.querySelector("#rm-farm-stop")?.addEventListener("click", () => {
+      stopAutoFarm("已手動停止掛機。");
+    });
+    panelEl.querySelector("#rm-farm-stop-lobby")?.addEventListener("click", () => {
+      const cid = farmRuntime.charId || selectedCharId || loggedInCharId;
+      stopAutoFarm("已停止掛機並返回大廳。");
+      const bridge = globalThis.__RO_MOD_BRIDGE;
+      if (bridge && typeof bridge.returnToLobby === "function") bridge.returnToLobby(cid);
+    });
+    panelEl.querySelector("#rm-farm-char")?.addEventListener("change", (e) => {
+      selectedCharId = e.target.value;
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-farm-stage")?.addEventListener("change", (e) => {
+      saveFarmCfg({ stageId: e.target.value });
+      renderPanel();
+    });
+    panelEl.querySelectorAll("[data-farm-pace]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pace = Number(btn.dataset.farmPace);
+        saveFarmCfg({ pace });
+        if (farmRuntime.running) {
+          const bridge = globalThis.__RO_MOD_BRIDGE;
+          const g = (bridge && typeof bridge.getGame === "function" ? bridge.getGame() : null) || activeGame;
+          if (g && !g.script?.worldRun && !g.isStory && bridge && typeof bridge.setPace === "function") {
+            bridge.setPace(pace);
+          }
+        }
+        renderPanel();
+      });
+    });
+    panelEl.querySelectorAll("[data-farm-move]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        saveFarmCfg({ moveMode: btn.dataset.farmMove });
+        renderPanel();
+      });
+    });
+    panelEl.querySelector("#rm-farm-kite")?.addEventListener("change", (e) => {
+      saveFarmCfg({ kiteRange: Math.round(clampNum(e.target.value, 80, 360, 170)) });
+      renderPanel();
+    });
+    panelEl.querySelectorAll("[data-farm-chk]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const key = el.dataset.farmChk;
+        saveFarmCfg({ [key]: el.checked });
+        if (farmRuntime.running) {
+          if (key === "bgWorker") {
+            if (el.checked) startFarmWorker();
+            else stopFarmWorker();
+          } else if (key === "audioKeepAlive") {
+            if (el.checked) startAudioKeepAlive();
+            else stopAudioKeepAlive();
+          }
+        }
+        renderPanel();
+      });
+    });
+    panelEl.querySelector("#rm-farm-maxruns")?.addEventListener("change", (e) => {
+      saveFarmCfg({ maxRuns: Math.floor(clampNum(e.target.value, 0, 9999, 0)) });
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-farm-delay")?.addEventListener("change", (e) => {
+      saveFarmCfg({ restartDelaySec: Number(clampNum(e.target.value, 1, 30, 2.5).toFixed(1)) });
+      renderPanel();
     });
 
     panelEl.querySelector("#rm-char-select")?.addEventListener("change", (e) => {
