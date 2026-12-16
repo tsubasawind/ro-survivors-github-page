@@ -2,6 +2,7 @@
   const MOD_KEY = "ro-survivors.local-mod.cfg.v1";
   const AUTO_KEY = "ro-survivors.local-mod.auto.v1";
   const FARM_KEY = "ro-survivors.local-mod.farm.v1";
+  const FAB_POS_KEY = "ro-survivors.local-mod.fab.v1";
   const BACKUP_KEY = "ro-survivors.local-mod.last-backup.v1";
   const CHARS_KEY = "ro-survivors.characters.v1";
   const ACCOUNT_KEY = "ro-survivors.account.v1";
@@ -150,6 +151,7 @@
     unlockAllStages: false,
     globalBonusStat: 0,
     globalBonusTalent: 0,
+    fabMode: "auto",
   };
 
   function clampNum(v, min, max, fallback) {
@@ -177,6 +179,7 @@
         unlockAllStages: !!raw.unlockAllStages,
         globalBonusStat: Math.floor(clampNum(raw.globalBonusStat, 0, 99999, 0)),
         globalBonusTalent: Math.floor(clampNum(raw.globalBonusTalent, 0, 9999, 0)),
+        fabMode: raw.fabMode === "show" || raw.fabMode === "hide" ? raw.fabMode : "auto",
       };
     } catch {
       return { ...DEFAULT_CFG };
@@ -1109,6 +1112,7 @@
   }
 
   function updateFarmLiveDom() {
+    updateFabVisual();
     if (!panelEl || panelEl.hidden) return;
     const badge = panelEl.querySelector("#rm-farm-head-badge");
     if (badge) badge.style.display = farmRuntime.running ? "inline-flex" : "none";
@@ -1160,6 +1164,7 @@
     const bridge = globalThis.__RO_MOD_BRIDGE;
     const g = (bridge && typeof bridge.getGame === "function" ? bridge.getGame() : null) || activeGame;
     if (g && g.movePath) g.movePath = null;
+    updateFabVisual();
     if (panelEl && !panelEl.hidden) renderPanel();
   }
 
@@ -1565,9 +1570,45 @@
 
   globalThis.__RO_MOD = api;
 
-  // ---------- 存檔快照備份與匯出（100% 相容 save-transfer.js） ----------
+  // ---------- 存檔快照備份與匯出（100% 相容 save-transfer.js，並附加面板設定） ----------
   const PROGRESS_KEYS = new Set([CHARS_KEY, ACCOUNT_KEY, PETS_KEY, ACH_KEY, COS_KEY]);
   const CHAR_KEY_RE = /^ro-survivors\.(?:run|stages-seen)\.v1\.[\w-]{1,40}$/;
+
+  function collectModSettings() {
+    return {
+      cfg: loadCfg(),
+      auto: loadAutoStore(),
+      farm: loadFarmCfg(),
+    };
+  }
+
+  function applyModSettings(modObj) {
+    if (!modObj || typeof modObj !== "object") return false;
+    let applied = false;
+    if (modObj.cfg && typeof modObj.cfg === "object") {
+      try { localStorage.setItem(MOD_KEY, JSON.stringify({ ...DEFAULT_CFG, ...modObj.cfg })); } catch {}
+      cfg = loadCfg();
+      if (activeGame && typeof activeGame.recomputeStats === "function") {
+        try { activeGame.recomputeStats(); } catch {}
+      }
+      applied = true;
+    }
+    if (modObj.auto && typeof modObj.auto === "object" && !Array.isArray(modObj.auto)) {
+      try { localStorage.setItem(AUTO_KEY, JSON.stringify(modObj.auto)); } catch {}
+      invalidateAutoCache();
+      applied = true;
+    }
+    if (modObj.farm && typeof modObj.farm === "object") {
+      try { localStorage.setItem(FARM_KEY, JSON.stringify({ ...DEFAULT_FARM, ...modObj.farm })); } catch {}
+      farmCfg = loadFarmCfg();
+      applied = true;
+    }
+    if (applied) {
+      cachedEffectiveMode = null;
+      syncFabVisibility();
+    }
+    return applied;
+  }
 
   function collectSaveData() {
     const data = {};
@@ -1586,6 +1627,7 @@
       version: 1,
       exportedAt: new Date().toISOString(),
       data,
+      modSettings: collectModSettings(),
     };
   }
 
@@ -1731,6 +1773,12 @@
       "#ro-local-mod .rm-farm-badge{display:inline-flex;align-items:center;gap:5px;font-size:11px;padding:1px 7px;border-radius:99px;background:rgba(34,197,94,.22);border:1px solid rgba(34,197,94,.5);color:#86efac}",
       "#ro-local-mod .rm-farm-dot{width:6px;height:6px;border-radius:50%;background:#4ade80}",
       "#ro-local-mod .rm-reload-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 12px;background:rgba(245,158,11,.16);border-bottom:1px solid rgba(245,158,11,.38);color:#fde68a;font-size:12px;flex-wrap:wrap}",
+      "#rm-fab{position:fixed;top:64px;right:10px;z-index:2147482999;display:inline-flex;align-items:center;justify-content:center;gap:4px;min-width:44px;height:30px;padding:0 9px;border-radius:999px;background:rgba(19,23,33,.78);color:#e2e8f0;border:1px solid rgba(148,163,184,.42);box-shadow:0 4px 14px rgba(0,0,0,.4);font:700 11px/1 system-ui,sans-serif;opacity:.68;cursor:pointer;user-select:none;touch-action:none;-webkit-tap-highlight-color:transparent}",
+      "#rm-fab:hover,#rm-fab.open{opacity:1;border-color:#60a5fa;color:#fff}",
+      "#rm-fab.farming{border-color:rgba(74,222,128,.8);color:#bbf7d0;opacity:.9}",
+      "#rm-fab .rm-fab-dot{width:6px;height:6px;border-radius:50%;background:#4ade80;display:none}",
+      "#rm-fab.farming .rm-fab-dot{display:inline-block}",
+      "#rm-fab[hidden]{display:none}",
     ].join("");
     document.head.appendChild(style);
   }
@@ -2606,14 +2654,36 @@
 
   function renderTransferTab() {
     const hasBackup = !!localStorage.getItem(BACKUP_KEY);
+    const autoCount = Object.keys(loadAutoStore()).length;
     return `
       <div class="rm-group">
-        <div class="rm-sec">存檔匯出／匯入（桌機 ↔ 筆電搬移）</div>
-        <div class="rm-muted">匯出的 JSON 格式與遊戲內建「選角畫面 → 匯入存檔」100% 相容，包含角色六維與額外素質／天賦點數。</div>
+        <div class="rm-sec">完整存檔匯出／匯入（桌機 ↔ 筆電／手機／平板一鍵搬家）</div>
+        <div class="rm-muted">匯出 JSON 包含遊戲完整存檔（角色、裝備、卡片、成就）以及本面板所有「選卡／掛機／金手指」設定，且仍 100% 相容原版遊戲匯入；從本面板匯入會一次全數還原。</div>
         <div class="rm-row">
-          <button type="button" class="rm-btn" id="rm-export-json">匯出完整存檔 JSON</button>
-          <button type="button" class="rm-btn sub" id="rm-import-json">匯入存檔 JSON</button>
+          <button type="button" class="rm-btn" id="rm-export-json">匯出完整存檔＋面板設定 JSON</button>
+          <button type="button" class="rm-btn sub" id="rm-import-json">匯入完整存檔 JSON</button>
           <input type="file" id="rm-import-file" accept=".json,application/json" hidden>
+        </div>
+      </div>
+      <div class="rm-group">
+        <div class="rm-sec">單獨匯出／匯入面板設定（選卡、掛機、金手指）</div>
+        <div class="rm-muted">只同步自動選卡（目前含 ${autoCount} 隻角色規則）、自動掛機與即時金手指設定，<b>不會覆蓋角色與背包存檔</b>，匯入後免重整立即生效（也支援直接選擇完整存檔 JSON 只套用裡面的設定）。</div>
+        <div class="rm-row">
+          <button type="button" class="rm-btn" id="rm-export-mod">單獨匯出選卡／掛機設定</button>
+          <button type="button" class="rm-btn sub" id="rm-import-mod">單獨匯入選卡／掛機設定</button>
+          <input type="file" id="rm-import-mod-file" accept=".json,application/json" hidden>
+        </div>
+      </div>
+      <div class="rm-group">
+        <div class="rm-sec">手機／平板開啟方式與浮動按鈕</div>
+        <div class="rm-muted">手機或平板沒有 F9 鍵時，可點畫面角落可拖曳的「MOD」半透明小鈕，或用「三指同時輕點畫面」開關面板。</div>
+        <div class="rm-row">
+          <span>浮動「MOD」按鈕顯示</span>
+          <div class="rm-row" style="gap:4px">
+            <button type="button" class="rm-btn xs ${cfg.fabMode === "auto" ? "" : "sub"}" data-fab-mode="auto">自動（手機/平板顯示）</button>
+            <button type="button" class="rm-btn xs ${cfg.fabMode === "show" ? "" : "sub"}" data-fab-mode="show">永遠顯示</button>
+            <button type="button" class="rm-btn xs ${cfg.fabMode === "hide" ? "" : "sub"}" data-fab-mode="hide">隱藏</button>
+          </div>
         </div>
       </div>
       <div class="rm-group">
@@ -2989,14 +3059,31 @@
     dragState = null;
   });
 
+  window.addEventListener("touchmove", (e) => {
+    if (!dragState || !panelEl || !e.touches || !e.touches[0]) return;
+    const t = e.touches[0];
+    applyPanelPosition(dragState.startLeft + (t.clientX - dragState.startX), dragState.startTop + (t.clientY - dragState.startY));
+  }, { passive: true });
+
+  window.addEventListener("touchend", () => {
+    dragState = null;
+  });
+
   function bindPanelEvents() {
     if (!panelEl) return;
-    panelEl.querySelector("#rm-drag-head")?.addEventListener("mousedown", (e) => {
+    const dragHead = panelEl.querySelector("#rm-drag-head");
+    dragHead?.addEventListener("mousedown", (e) => {
       if (e.button !== 0 || e.target.closest("button")) return;
       e.preventDefault();
       const rect = panelEl.getBoundingClientRect();
       dragState = { startX: e.clientX, startY: e.clientY, startLeft: rect.left, startTop: rect.top };
     });
+    dragHead?.addEventListener("touchstart", (e) => {
+      if (e.target.closest("button") || !e.touches || !e.touches[0]) return;
+      const t = e.touches[0];
+      const rect = panelEl.getBoundingClientRect();
+      dragState = { startX: t.clientX, startY: t.clientY, startLeft: rect.left, startTop: rect.top };
+    }, { passive: true });
     panelEl.querySelector("#rm-close")?.addEventListener("click", () => togglePanel(false));
     panelEl.querySelector("#rm-reload-now")?.addEventListener("click", () => location.reload());
     panelEl.querySelectorAll("[data-tab]").forEach((btn) => {
@@ -3817,7 +3904,7 @@
       const save = collectSaveData();
       const stamp = save.exportedAt.replace(/[:.]/g, "-");
       downloadJson(save, "ro-survivors-save-" + stamp + ".json");
-      setStatus("已下載完整存檔 JSON（可直接傳至筆電匯入）。");
+      setStatus("已下載完整存檔＋面板設定 JSON（可直接傳至筆電／手機／平板匯入）。");
     });
     const fileInp = panelEl.querySelector("#rm-import-file");
     panelEl.querySelector("#rm-import-json")?.addEventListener("click", () => fileInp?.click());
@@ -3839,11 +3926,49 @@
         }
         for (const k of cur) if (!nextKeys.has(k)) localStorage.removeItem(k);
         for (const [k, v] of Object.entries(parsed.data)) localStorage.setItem(k, JSON.stringify(v));
-        setStatus("匯入成功，重新整理中…");
+        const hasMod = !!(parsed.modSettings && applyModSettings(parsed.modSettings));
+        setStatus(hasMod ? "存檔與選卡／掛機設定已全部匯入，重新整理中…" : "存檔匯入成功，重新整理中…");
         setTimeout(() => location.reload(), 400);
       } catch (err) {
         setStatus("匯入失敗：" + (err && err.message ? err.message : String(err)));
       }
+    });
+    panelEl.querySelector("#rm-export-mod")?.addEventListener("click", () => {
+      const payload = {
+        format: "ro-survivors-mod-settings",
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        modSettings: collectModSettings(),
+      };
+      const stamp = payload.exportedAt.replace(/[:.]/g, "-");
+      downloadJson(payload, "ro-survivors-mod-settings-" + stamp + ".json");
+      setStatus("已下載選卡／掛機／金手指設定檔（不含角色存檔）。");
+    });
+    const modFileInp = panelEl.querySelector("#rm-import-mod-file");
+    panelEl.querySelector("#rm-import-mod")?.addEventListener("click", () => modFileInp?.click());
+    modFileInp?.addEventListener("change", async () => {
+      const f = modFileInp.files && modFileInp.files[0];
+      if (!f) return;
+      try {
+        const parsed = JSON.parse(await f.text());
+        const modObj = parsed && (parsed.format === "ro-survivors-mod-settings" || parsed.format === "ro-survivors-save")
+          ? parsed.modSettings
+          : null;
+        if (!modObj || !applyModSettings(modObj)) {
+          setStatus("檔案中找不到面板設定資料，請確認選擇正確的設定或新版完整存檔 JSON。");
+          return;
+        }
+        setStatus("已即時套用選卡／掛機／金手指設定（角色存檔未更動，免重整）。");
+      } catch (err) {
+        setStatus("設定匯入失敗：" + (err && err.message ? err.message : String(err)));
+      }
+    });
+    panelEl.querySelectorAll("[data-fab-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        api.set({ fabMode: btn.dataset.fabMode });
+        syncFabVisibility();
+        setStatus("已更新浮動「MOD」按鈕顯示模式。");
+      });
     });
     panelEl.querySelector("#rm-restore-snap")?.addEventListener("click", () => {
       if (restoreLastSnapshot()) {
@@ -3853,17 +3978,121 @@
     });
   }
 
+  let fabEl = null;
+
+  function isTouchDevice() {
+    try {
+      if (typeof window === "undefined") return false;
+      if (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) return true;
+      return (navigator.maxTouchPoints || 0) > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  function shouldShowFab() {
+    if (cfg.fabMode === "show") return true;
+    if (cfg.fabMode === "hide") return false;
+    return isTouchDevice();
+  }
+
+  function applyFabPos(left, top) {
+    if (!fabEl) return;
+    const w = fabEl.offsetWidth || 48;
+    const h = fabEl.offsetHeight || 30;
+    const cl = Math.max(4, Math.min(window.innerWidth - w - 4, left));
+    const ct = Math.max(4, Math.min(window.innerHeight - h - 4, top));
+    fabEl.style.left = cl + "px";
+    fabEl.style.top = ct + "px";
+    fabEl.style.right = "auto";
+    return { left: cl, top: ct };
+  }
+
+  function updateFabVisual() {
+    if (!fabEl) return;
+    fabEl.classList.toggle("open", !!(panelEl && !panelEl.hidden));
+    fabEl.classList.toggle("farming", !!farmRuntime.running);
+  }
+
+  function syncFabVisibility() {
+    if (!document.body) return;
+    if (!shouldShowFab()) {
+      if (fabEl) fabEl.hidden = true;
+      return;
+    }
+    ensureFab();
+    fabEl.hidden = false;
+    updateFabVisual();
+  }
+
+  function ensureFab() {
+    if (fabEl || !document.body) return fabEl;
+    ensureStyles();
+    fabEl = document.createElement("button");
+    fabEl.type = "button";
+    fabEl.id = "rm-fab";
+    fabEl.title = "開啟／關閉修改面板（可拖曳移動）";
+    fabEl.innerHTML = `<span class="rm-fab-dot"></span><span>MOD</span>`;
+    ["mousedown", "pointerdown", "touchstart"].forEach((ev) => {
+      fabEl.addEventListener(ev, (e) => e.stopPropagation(), { passive: true });
+    });
+
+    let fabDrag = null;
+    const startDrag = (cx, cy) => {
+      const rect = fabEl.getBoundingClientRect();
+      fabDrag = { sx: cx, sy: cy, sl: rect.left, st: rect.top, moved: false };
+    };
+    const moveDrag = (cx, cy) => {
+      if (!fabDrag) return;
+      const dx = cx - fabDrag.sx;
+      const dy = cy - fabDrag.sy;
+      if (!fabDrag.moved && Math.hypot(dx, dy) > 6) fabDrag.moved = true;
+      if (fabDrag.moved) applyFabPos(fabDrag.sl + dx, fabDrag.st + dy);
+    };
+    const endDrag = () => {
+      if (!fabDrag) return;
+      const wasMoved = fabDrag.moved;
+      fabDrag = null;
+      if (wasMoved) {
+        const rect = fabEl.getBoundingClientRect();
+        try { localStorage.setItem(FAB_POS_KEY, JSON.stringify({ left: Math.round(rect.left), top: Math.round(rect.top) })); } catch {}
+      } else {
+        togglePanel();
+      }
+    };
+
+    fabEl.addEventListener("pointerdown", (e) => {
+      if (e.button !== undefined && e.button !== 0 && e.pointerType === "mouse") return;
+      try { fabEl.setPointerCapture(e.pointerId); } catch {}
+      startDrag(e.clientX, e.clientY);
+    });
+    fabEl.addEventListener("pointermove", (e) => {
+      if (!fabDrag) return;
+      moveDrag(e.clientX, e.clientY);
+    });
+    fabEl.addEventListener("pointerup", () => endDrag());
+    fabEl.addEventListener("pointercancel", () => { fabDrag = null; });
+
+    document.body.appendChild(fabEl);
+    const savedPos = readJson(FAB_POS_KEY, null);
+    if (savedPos && Number.isFinite(savedPos.left) && Number.isFinite(savedPos.top)) {
+      applyFabPos(savedPos.left, savedPos.top);
+    }
+    updateFabVisual();
+    return fabEl;
+  }
+
   function ensurePanel() {
     if (panelEl) return panelEl;
     ensureStyles();
     panelEl = document.createElement("div");
     panelEl.id = "ro-local-mod";
     panelEl.hidden = true;
-    ["keydown", "keyup", "keypress", "mousedown", "pointerdown", "wheel"].forEach((ev) => {
+    ["keydown", "keyup", "keypress", "mousedown", "pointerdown", "touchstart", "wheel"].forEach((ev) => {
       panelEl.addEventListener(ev, (e) => {
         if (ev === "keydown" && (e.key === "F9" || e.key === "Escape")) return;
         e.stopPropagation();
-      });
+      }, ev === "touchstart" ? { passive: true } : undefined);
     });
     document.body.appendChild(panelEl);
     return panelEl;
@@ -3878,6 +4107,34 @@
       statusMsg = "";
       syncSelectedCharToLoggedIn();
       renderPanel();
+    }
+    updateFabVisual();
+  }
+
+  // 手機／平板三指輕點備援手勢（即使隱藏浮動按鈕也能叫出面板）
+  let triTapAt = 0;
+  window.addEventListener("touchstart", (e) => {
+    if (e.touches && e.touches.length === 3) {
+      const now = Date.now();
+      if (now - triTapAt > 450) {
+        triTapAt = now;
+        togglePanel();
+      }
+    }
+  }, { passive: true });
+
+  window.addEventListener("resize", () => {
+    if (fabEl && !fabEl.hidden) {
+      const rect = fabEl.getBoundingClientRect();
+      applyFabPos(rect.left, rect.top);
+    }
+  });
+
+  if (typeof document !== "undefined") {
+    if (document.readyState === "loading") {
+      window.addEventListener("DOMContentLoaded", () => syncFabVisibility());
+    } else {
+      syncFabVisibility();
     }
   }
 
