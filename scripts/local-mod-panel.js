@@ -151,7 +151,7 @@
     unlockAllStages: false,
     globalBonusStat: 0,
     globalBonusTalent: 0,
-    fabMode: "auto",
+    fabMode: "hide",
   };
 
   function clampNum(v, min, max, fallback) {
@@ -179,7 +179,7 @@
         unlockAllStages: !!raw.unlockAllStages,
         globalBonusStat: Math.floor(clampNum(raw.globalBonusStat, 0, 99999, 0)),
         globalBonusTalent: Math.floor(clampNum(raw.globalBonusTalent, 0, 9999, 0)),
-        fabMode: raw.fabMode === "show" || raw.fabMode === "hide" ? raw.fabMode : "auto",
+        fabMode: raw.fabMode === "show" || raw.fabMode === "auto" ? raw.fabMode : "hide",
       };
     } catch {
       return { ...DEFAULT_CFG };
@@ -2676,13 +2676,13 @@
       </div>
       <div class="rm-group">
         <div class="rm-sec">手機／平板開啟方式與浮動按鈕</div>
-        <div class="rm-muted">手機或平板沒有 F9 鍵時，可點畫面角落可拖曳的「MOD」半透明小鈕，或用「三指同時輕點畫面」開關面板。</div>
+        <div class="rm-muted">預設隱藏浮動按鈕（外人打開網頁不會看到任何修改痕跡）。手機／平板可用「三指同時輕點畫面」或網址加 <code>?mod=1</code> 開關面板。</div>
         <div class="rm-row">
           <span>浮動「MOD」按鈕顯示</span>
           <div class="rm-row" style="gap:4px">
-            <button type="button" class="rm-btn xs ${cfg.fabMode === "auto" ? "" : "sub"}" data-fab-mode="auto">自動（手機/平板顯示）</button>
+            <button type="button" class="rm-btn xs ${cfg.fabMode === "hide" ? "" : "sub"}" data-fab-mode="hide">隱藏（預設）</button>
+            <button type="button" class="rm-btn xs ${cfg.fabMode === "auto" ? "" : "sub"}" data-fab-mode="auto">僅手機/平板顯示</button>
             <button type="button" class="rm-btn xs ${cfg.fabMode === "show" ? "" : "sub"}" data-fab-mode="show">永遠顯示</button>
-            <button type="button" class="rm-btn xs ${cfg.fabMode === "hide" ? "" : "sub"}" data-fab-mode="hide">隱藏</button>
           </div>
         </div>
       </div>
