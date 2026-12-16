@@ -232,7 +232,35 @@
   let cfg = loadCfg();
   let activeChar = null;
   let runChar = null;
+  let loggedInCharId = "";
   let activeGame = null;
+  const LAST_CHAR_SESSION_KEY = "ro-survivors.local-mod.last-char.v1";
+
+  function getPreferredCharId(chars) {
+    if (!Array.isArray(chars) || !chars.length) return "";
+    if (loggedInCharId && chars.some((c) => c.id === loggedInCharId)) return loggedInCharId;
+    if (runChar && runChar.id && chars.some((c) => c.id === runChar.id)) return runChar.id;
+    try {
+      const last = sessionStorage.getItem(LAST_CHAR_SESSION_KEY) || "";
+      if (last && chars.some((c) => c.id === last)) return last;
+    } catch {}
+    return chars[0].id;
+  }
+
+  function syncSelectedCharToLoggedIn() {
+    const chars = readJson(CHARS_KEY, []);
+    if (!Array.isArray(chars) || !chars.length) return;
+    const liveId = (loggedInCharId && chars.some((c) => c.id === loggedInCharId))
+      ? loggedInCharId
+      : (runChar && runChar.id && chars.some((c) => c.id === runChar.id) ? runChar.id : "");
+    const targetId = liveId || (!selectedCharId || !chars.some((c) => c.id === selectedCharId) ? getPreferredCharId(chars) : selectedCharId);
+    if (targetId && targetId !== selectedCharId) {
+      selectedCharId = targetId;
+      gearDraftUid = "";
+      gearDraft = null;
+      expandedAutoSkill = "";
+    }
+  }
   let expandedAutoSkill = "";
   let cachedPlanCharId = "";
   let cachedPlanObj = null;
@@ -857,9 +885,35 @@
     setActiveChar: (ch) => {
       activeChar = ch && typeof ch === "object" ? ch : null;
     },
+    setLoggedInCharId: (cid) => {
+      const next = typeof cid === "string" ? cid : "";
+      loggedInCharId = next;
+      if (next) {
+        try { sessionStorage.setItem(LAST_CHAR_SESSION_KEY, next); } catch {}
+        if (selectedCharId !== next) {
+          selectedCharId = next;
+          gearDraftUid = "";
+          gearDraft = null;
+          expandedAutoSkill = "";
+        }
+        if (panelEl && !panelEl.hidden) renderPanel();
+      }
+    },
     setRunChar: (ch) => {
       runChar = ch && typeof ch === "object" ? ch : null;
-      if (runChar) activeChar = runChar;
+      if (runChar) {
+        activeChar = runChar;
+        if (runChar.id) {
+          loggedInCharId = runChar.id;
+          try { sessionStorage.setItem(LAST_CHAR_SESSION_KEY, runChar.id); } catch {}
+          if (selectedCharId !== runChar.id) {
+            selectedCharId = runChar.id;
+            gearDraftUid = "";
+            gearDraft = null;
+            expandedAutoSkill = "";
+          }
+        }
+      }
       invalidateAutoCache();
     },
     bindGame: (g) => {
@@ -1284,7 +1338,7 @@
       return `<div class="rm-group"><div class="rm-muted">目前尚無角色存檔，請先在遊戲內建立角色後再開啟修改器。</div></div>`;
     }
     if (!selectedCharId || !chars.some((c) => c.id === selectedCharId)) {
-      selectedCharId = chars[0].id;
+      selectedCharId = getPreferredCharId(chars);
       gearDraftUid = "";
       gearDraft = null;
     }
@@ -1426,7 +1480,7 @@
         <div class="rm-row">
           <span class="rm-sec">選擇角色</span>
           <select id="rm-gear-char-select" style="flex:1;max-width:340px">
-            ${chars.map((c) => `<option value="${esc(c.id)}" ${c.id === ch.id ? "selected" : ""}>${esc(c.name)} · ${esc(getEffectiveCharJob(c))} (Lv.${c.level ?? 1})</option>`).join("")}
+            ${chars.map((c) => `<option value="${esc(c.id)}" ${c.id === ch.id ? "selected" : ""}>${esc(c.name)} · ${esc(getEffectiveCharJob(c))} (Lv.${c.level ?? 1})${c.id === loggedInCharId ? " [登入中]" : ""}</option>`).join("")}
           </select>
         </div>
         <div class="rm-slots">
@@ -1503,7 +1557,7 @@
     }
     const chars = readJson(CHARS_KEY, []);
     if (Array.isArray(chars) && chars.length && (!selectedCharId || !chars.some((c) => c.id === selectedCharId))) {
-      selectedCharId = chars[0].id;
+      selectedCharId = getPreferredCharId(chars);
     }
     const ch = Array.isArray(chars) ? (chars.find((c) => c.id === selectedCharId) || chars[0] || null) : null;
     const acc = readJson(ACCOUNT_KEY, { inventory: [] });
@@ -1556,7 +1610,7 @@
         ${chars.length ? `<div class="rm-row">
           <span class="rm-muted">參考角色（篩選可穿戴裝備與技能詞綴）</span>
           <select id="rm-spawn-char" style="flex:1;max-width:260px">
-            ${chars.map((c) => `<option value="${esc(c.id)}" ${ch && c.id === ch.id ? "selected" : ""}>${esc(c.name)} · ${esc(getEffectiveCharJob(c))}</option>`).join("")}
+            ${chars.map((c) => `<option value="${esc(c.id)}" ${ch && c.id === ch.id ? "selected" : ""}>${esc(c.name)} · ${esc(getEffectiveCharJob(c))}${c.id === loggedInCharId ? " [登入中]" : ""}</option>`).join("")}
           </select>
         </div>` : ""}
         <div class="rm-row" style="gap:4px;justify-content:flex-start">
@@ -1738,7 +1792,7 @@
       return `<div class="rm-group"><div class="rm-muted">目前尚無角色存檔，請先在遊戲內建立角色後再開啟修改器。</div></div>`;
     }
     if (!selectedCharId || !chars.some((c) => c.id === selectedCharId)) {
-      selectedCharId = chars[0].id;
+      selectedCharId = getPreferredCharId(chars);
     }
     const ch = chars.find((c) => c.id === selectedCharId) || chars[0];
     const st = ch.stats || { str: 1, agi: 1, vit: 1, int: 1, dex: 1, luk: 1 };
@@ -1757,7 +1811,7 @@
         <div class="rm-row">
           <span class="rm-sec">選擇角色</span>
           <select id="rm-char-select" style="flex:1;max-width:300px">
-            ${chars.map((c) => `<option value="${esc(c.id)}" ${c.id === ch.id ? "selected" : ""}>${esc(c.name)} · ${esc(c.job)} (Lv.${c.level ?? 1} / Job.${c.jobLevel ?? 1})</option>`).join("")}
+            ${chars.map((c) => `<option value="${esc(c.id)}" ${c.id === ch.id ? "selected" : ""}>${esc(c.name)} · ${esc(c.job)} (Lv.${c.level ?? 1} / Job.${c.jobLevel ?? 1})${c.id === loggedInCharId ? " [登入中]" : ""}</option>`).join("")}
           </select>
         </div>
         <div class="rm-row">
@@ -2008,7 +2062,7 @@
       return `<div class="rm-group"><div class="rm-muted">目前尚無角色存檔，請先在遊戲內建立角色後再開啟設定。</div></div>`;
     }
     if (!selectedCharId || !chars.some((c) => c.id === selectedCharId)) {
-      selectedCharId = (runChar && chars.some((c) => c.id === runChar.id)) ? runChar.id : chars[0].id;
+      selectedCharId = getPreferredCharId(chars);
     }
     const ch = chars.find((c) => c.id === selectedCharId) || chars[0];
     const plan = getCharAutoPlan(ch);
@@ -2024,7 +2078,7 @@
         <div class="rm-row">
           <span class="rm-sec">設定對象角色（各角色獨立儲存）</span>
           <select id="rm-auto-char" style="flex:1;max-width:300px">
-            ${chars.map((c) => `<option value="${esc(c.id)}" ${c.id === ch.id ? "selected" : ""}>${esc(c.name)} · ${esc(getEffectiveCharJob(c))} (Lv.${c.level ?? 1})</option>`).join("")}
+            ${chars.map((c) => `<option value="${esc(c.id)}" ${c.id === ch.id ? "selected" : ""}>${esc(c.name)} · ${esc(getEffectiveCharJob(c))} (Lv.${c.level ?? 1})${c.id === loggedInCharId ? " [登入中]" : ""}</option>`).join("")}
           </select>
         </div>
         <label class="rm-chk"><input type="checkbox" data-auto-chk="enabled" ${plan.enabled ? "checked" : ""}>啟用戰鬥自動選技能卡（進場不彈窗，自動照下方順序選取）</label>
@@ -3033,6 +3087,7 @@
     el.hidden = !show;
     if (show) {
       statusMsg = "";
+      syncSelectedCharToLoggedIn();
       renderPanel();
     }
   }

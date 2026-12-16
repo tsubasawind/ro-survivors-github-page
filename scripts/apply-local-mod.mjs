@@ -285,6 +285,39 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
+  // 15. 當前登入角色追蹤（南門城鎮登入、單機廣場登入與登出回選角）
+  results.push(
+    applyReplace(
+      out,
+      "當前登入角色追蹤：南門城鎮",
+      /([a-zA-Z_$][\w$]*)\s*=\s*([a-zA-Z_$][\w$]*);\s*document\.body\.classList\.add\("in-lobby"\);/,
+      (_, pcVar, cid) =>
+        `${pcVar} = ${cid};\n    globalThis.__RO_MOD?.setLoggedInCharId?.(${cid});\n    document.body.classList.add("in-lobby");`
+    )
+  );
+  out = results.at(-1).code;
+
+  results.push(
+    applyReplace(
+      out,
+      "當前登入角色追蹤：單機廣場",
+      /([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*),document\.body\.classList\.add\("in-lobby"\)/,
+      (_, pcVar, cid) =>
+        `${pcVar}=${cid},globalThis.__RO_MOD?.setLoggedInCharId?.(${cid}),document.body.classList.add("in-lobby")`
+    )
+  );
+  out = results.at(-1).code;
+
+  results.push(
+    applyReplace(
+      out,
+      "當前登入角色追蹤：登出清除",
+      /document\.body\.classList\.remove\("in-lobby"\)/,
+      `(globalThis.__RO_MOD?.setLoggedInCharId?.(""),document.body.classList.remove("in-lobby"))`
+    )
+  );
+  out = results.at(-1).code;
+
   return { code: out, okCount: results.filter((r) => r.ok).length, total: results.length };
 }
 
