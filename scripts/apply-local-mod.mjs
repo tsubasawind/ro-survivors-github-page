@@ -366,6 +366,18 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
+  // 20. 自動掛機：免疫視窗切換／遮擋時的自動暫停（Be.autoPause）
+  results.push(
+    applyReplace(
+      out,
+      "自動掛機：免疫切窗自動暫停",
+      /document\.addEventListener\("visibilitychange",\(\)=>\{document\.hidden&&([a-zA-Z_$][\w$]*)\.autoPause&&\(([a-zA-Z_$][\w$]*)==null\?void 0:\2\.state\)==="playing"&&!([a-zA-Z_$][\w$]*)&&!([a-zA-Z_$][\w$]*)&&([a-zA-Z_$][\w$]*)\(\)\}\)/,
+      (_, optsVar, W, Ot, Ko, pauseFn) =>
+        `document.addEventListener("visibilitychange",()=>{document.hidden&&${optsVar}.autoPause&&!globalThis.__RO_MOD?.isAutoFarmActive?.()&&(${W}==null?void 0:${W}.state)==="playing"&&!${Ot}&&!${Ko}&&${pauseFn}()})`
+    )
+  );
+  out = results.at(-1).code;
+
   return { code: out, okCount: results.filter((r) => r.ok).length, total: results.length };
 }
 

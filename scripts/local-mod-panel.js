@@ -935,7 +935,9 @@
     totalKills: 0,
     currentRunKills: 0,
     startedAt: 0,
-    lastAdvanceAt: 0,
+    lastRafAdvanceAt: 0,
+    lastWorkerPumpAt: 0,
+    inWorkerPump: false,
     lastAiTickAt: 0,
     detourSign: 1,
     stuck: { x: 0, y: 0, at: 0, detourUntil: 0, tx: 0, ty: 0 },
@@ -1053,13 +1055,21 @@
     }
     if (g.state !== "playing") return;
     const now = performance.now();
-    const gap = now - farmRuntime.lastAdvanceAt;
-    if (gap < 120) return;
-    const dt = Math.min(0.08, Math.max(0.016, gap / 1000));
+    // 前景 requestAnimationFrame 正常運行時不插手，避免重複步進
+    if (now - farmRuntime.lastRafAdvanceAt < 120) {
+      farmRuntime.lastWorkerPumpAt = now;
+      return;
+    }
+    const baseAt = farmRuntime.lastWorkerPumpAt || farmRuntime.lastRafAdvanceAt || now;
+    const dt = Math.min(0.1, Math.max(0.016, (now - baseAt) / 1000));
+    farmRuntime.lastWorkerPumpAt = now;
     const pace = g.script && g.script.worldRun ? 2 : (g.isStory ? 1 : (farmCfg.pace || 1));
+    farmRuntime.inWorkerPump = true;
     try {
       g.advance(dt, pace);
-    } catch {}
+    } catch {} finally {
+      farmRuntime.inWorkerPump = false;
+    }
   }
 
   function startFarmWorker() {
@@ -1182,7 +1192,9 @@
       }
       farmRuntime.phase = "playing";
       farmRuntime.phaseNote = `掛機中 · 第 ${farmRuntime.runsDone + 1} 場`;
-      farmRuntime.lastAdvanceAt = performance.now();
+      const now = performance.now();
+      farmRuntime.lastRafAdvanceAt = now;
+      farmRuntime.lastWorkerPumpAt = now;
       updateFarmLiveDom();
     } catch (err) {
       stopAutoFarm("啟動副本發生例外：" + (err && err.message ? err.message : String(err)));
@@ -1220,7 +1232,9 @@
     farmRuntime.totalKills = 0;
     farmRuntime.currentRunKills = 0;
     farmRuntime.startedAt = Date.now();
-    farmRuntime.lastAdvanceAt = performance.now();
+    const nowStart = performance.now();
+    farmRuntime.lastRafAdvanceAt = nowStart;
+    farmRuntime.lastWorkerPumpAt = nowStart;
     farmRuntime.lastAiTickAt = 0;
     farmRuntime.stuck = { x: 0, y: 0, at: 0, detourUntil: 0, tx: 0, ty: 0 };
 
@@ -1524,7 +1538,11 @@
     handleChest: (q, hand, onDone) => handleChest(q, hand, onDone),
     markAdvance: (g) => {
       if (g && typeof g === "object") activeGame = g;
-      farmRuntime.lastAdvanceAt = performance.now();
+      if (!farmRuntime.inWorkerPump) {
+        const now = performance.now();
+        farmRuntime.lastRafAdvanceAt = now;
+        farmRuntime.lastWorkerPumpAt = now;
+      }
     },
     tickAutoFarm: (g, dt) => tickAutoFarm(g, dt),
     shouldSkipDropReveal: () => !!(farmRuntime.running && farmCfg.skipDropReveal),
