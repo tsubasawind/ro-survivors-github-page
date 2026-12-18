@@ -202,36 +202,51 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
-  // 9. 自動選卡：進局記錄角色並掛鉤 onLevelUp（自動選技能與詞條）
+  // 9a. 自動選卡：進局記錄角色（相容 2.0/2.1 舊格式與 2.2 expeditionProgressionEvents）
+  let runCharVar = "void 0";
   results.push(
     applyReplace(
       out,
-      "自動選卡：onLevelUp 掛鉤",
-      /([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)=!1;const ([a-zA-Z_$][\w$]*)=\{onLevelUp:([a-zA-Z_$][\w$]*)=>\{const ([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*);if\(\6\.autoPick\)\{queueMicrotask\(\(\)=>\{\7!==\6\|\|\6\.state!=="levelup"\|\|\6\.pendingLevelUps<=0\|\|\(\6\.choose\(([a-zA-Z_$][\w$]*)\(\6,\5\)\),\6\.state!=="levelup"&&([a-zA-Z_$][\w$]*)\(\)\)\}\);return\}/,
-      (_, Ht, a, Js, E, T, q, W, dE, Ts) =>
-        `${Ht}=${a},globalThis.__RO_MOD?.setRunChar?.(${a}),${Js}=!1;const ${E}={onLevelUp:${T}=>{const ${q}=${W};if(globalThis.__RO_MOD?.wantsAutoLevelUp?.(${q},${Ht})){queueMicrotask(()=>{${W}!==${q}||${q}.state!=="levelup"||${q}.pendingLevelUps<=0||globalThis.__RO_MOD.handleLevelUp(${q},${T},${Ht},()=>${Ts}())});return}if(${q}.autoPick){queueMicrotask(()=>{${W}!==${q}||${q}.state!=="levelup"||${q}.pendingLevelUps<=0||(${q}.choose(${dE}(${q},${T})),${q}.state!=="levelup"&&${Ts}())});return}`
+      "自動選卡：進局記錄角色",
+      /([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)=!1;const ([a-zA-Z_$][\w$]*)=\{(?=\.\.\.expeditionProgressionEvents\(\),|onLevelUp:)/,
+      (_, Ht, a, Js, E) => {
+        runCharVar = Ht;
+        return `${Ht}=${a},globalThis.__RO_MOD?.setRunChar?.(${a}),${Js}=!1;const ${E}={`;
+      }
     )
   );
   out = results.at(-1).code;
 
-  // 10. 自動選卡：onSkillDeity 掛鉤（自動給最優先已學技能領神祇）
+  // 9b. 自動選卡：onLevelUp 掛鉤（自動選技能與詞條，相容 2.2.0 expeditionProgressionEvents）
+  results.push(
+    applyReplace(
+      out,
+      "自動選卡：onLevelUp 掛鉤",
+      /onLevelUp:\s*\(?([a-zA-Z_$][\w$]*)\)?\s*=>\s*\{\s*const\s+([a-zA-Z_$][\w$]*)\s*=\s*([a-zA-Z_$][\w$]*);\s*if\s*\(\2\.autoPick\)\s*\{\s*queueMicrotask\(\(\)\s*=>\s*\{\s*\3\s*!==\s*\2\s*\|\|\s*\2\.state\s*!==\s*"levelup"\s*\|\|\s*\2\.pendingLevelUps\s*<=\s*0\s*\|\|\s*\(\2\.choose\(([a-zA-Z_$][\w$]*)\(\2,\s*\1\)\),\s*\2\.state\s*!==\s*"levelup"\s*&&\s*([a-zA-Z_$][\w$]*)\(\)\);?\s*\}\);\s*return;?\s*\}/,
+      (_, T, q, W, dE, Ts) =>
+        `onLevelUp:${T}=>{const ${q}=${W};if(globalThis.__RO_MOD?.wantsAutoLevelUp?.(${q},${runCharVar})){queueMicrotask(()=>{${W}!==${q}||${q}.state!=="levelup"||${q}.pendingLevelUps<=0||globalThis.__RO_MOD.handleLevelUp(${q},${T},${runCharVar},()=>${Ts}())});return}if(${q}.autoPick){queueMicrotask(()=>{${W}!==${q}||${q}.state!=="levelup"||${q}.pendingLevelUps<=0||(${q}.choose(${dE}(${q},${T})),${q}.state!=="levelup"&&${Ts}())});return}`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 10. 自動選卡：onSkillDeity 掛鉤（自動給最優先已學技能領神祇，相容 2.2.0）
   results.push(
     applyReplace(
       out,
       "自動選卡：onSkillDeity 掛鉤",
-      /onSkillDeity:([a-zA-Z_$][\w$]*)=>\{const ([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*);if\(wantsAutoDeity\(\2\)\)\{queueMicrotask\(\(\)=>\{if\(\3!==\2\|\|\2\.state!=="levelup"\|\|!\2\.needsSkillDeity\(\)\)return;const ([a-zA-Z_$][\w$]*)=pickSkillDeity\(\2,\2\.skillDeitySkills\(\)\);\4&&\(\2\.chooseSkillDeity\(\4\),\2\.state!=="levelup"&&([a-zA-Z_$][\w$]*)\(\)\)\}\);return\}/,
+      /onSkillDeity:\s*\(?([a-zA-Z_$][\w$]*)\)?\s*=>\s*\{\s*const\s+([a-zA-Z_$][\w$]*)\s*=\s*([a-zA-Z_$][\w$]*);\s*if\s*\(wantsAutoDeity\(\2\)\)\s*\{\s*queueMicrotask\(\(\)\s*=>\s*\{\s*if\s*\(\3\s*!==\s*\2\s*\|\|\s*\2\.state\s*!==\s*"levelup"\s*\|\|\s*!\2\.needsSkillDeity\(\)\)\s*return;\s*const\s+([a-zA-Z_$][\w$]*)\s*=\s*pickSkillDeity\(\2,\s*\2\.skillDeitySkills\(\)\);\s*\4\s*&&\s*\(\2\.chooseSkillDeity\(\4\),\s*\2\.state\s*!==\s*"levelup"\s*&&\s*([a-zA-Z_$][\w$]*)\(\)\);?\s*\}\);\s*return;?\s*\}/,
       (_, T, q, W, N, Ts) =>
         `onSkillDeity:${T}=>{const ${q}=${W};if(globalThis.__RO_MOD?.wantsAutoDeity?.(${q})){queueMicrotask(()=>{${W}!==${q}||${q}.state!=="levelup"||!${q}.needsSkillDeity()||globalThis.__RO_MOD.handleSkillDeity(${q},${T},()=>${Ts}())});return}if(wantsAutoDeity(${q})){queueMicrotask(()=>{if(${W}!==${q}||${q}.state!=="levelup"||!${q}.needsSkillDeity())return;const ${N}=pickSkillDeity(${q},${q}.skillDeitySkills());${N}&&(${q}.chooseSkillDeity(${N}),${q}.state!=="levelup"&&${Ts}())});return}`
     )
   );
   out = results.at(-1).code;
 
-  // 11. 自動選卡：onChest 掛鉤（寶箱 5 類自動選取與滿上限放逐）
+  // 11. 自動選卡：onChest 掛鉤（寶箱 5 類自動選取與滿上限放逐，相容 2.2.0）
   results.push(
     applyReplace(
       out,
       "自動選卡：onChest 掛鉤",
-      /onChest:\(([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)\)=>\{const ([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)=>\6\.filter\(([a-zA-Z_$][\w$]*)=>\{const ([a-zA-Z_$][\w$]*)=\3\.runItems\.slots\.get\(\7\.slot\);return!\8\|\|\8\.item===\7\.item\}\);if\(\3\.autoChest\)\{const \6=\5\(\1\);if\(\6\.length\)\{queueMicrotask\(\(\)=>\{\4!==\3\|\|\3\.state!=="levelup"\|\|\(\3\.chooseChest\(([a-zA-Z_$][\w$]*)\(\3,\6\)\),\3\.state!=="levelup"&&([a-zA-Z_$][\w$]*)\(\)\)\}\);return\}\}/,
+      /onChest:\s*\(([a-zA-Z_$][\w$]*),\s*([a-zA-Z_$][\w$]*)\)\s*=>\s*\{\s*const\s+([a-zA-Z_$][\w$]*)\s*=\s*([a-zA-Z_$][\w$]*),\s*([a-zA-Z_$][\w$]*)\s*=\s*\(?([a-zA-Z_$][\w$]*)\)?\s*=>\s*\6\.filter\(\(?([a-zA-Z_$][\w$]*)\)?\s*=>\s*\{\s*const\s+([a-zA-Z_$][\w$]*)\s*=\s*\3\.runItems\.slots\.get\(\7\.slot\);\s*return\s*!\8\s*\|\|\s*\8\.item\s*===\s*\7\.item;?\s*\}\);\s*if\s*\(\3\.autoChest\)\s*\{\s*const\s+\6\s*=\s*\5\(\1\);\s*if\s*\(\6\.length\)\s*\{\s*queueMicrotask\(\(\)\s*=>\s*\{\s*\4\s*!==\s*\3\s*\|\|\s*\3\.state\s*!==\s*"levelup"\s*\|\|\s*\(\3\.chooseChest\(([a-zA-Z_$][\w$]*)\(\3,\s*\6\)\),\s*\3\.state\s*!==\s*"levelup"\s*&&\s*([a-zA-Z_$][\w$]*)\(\)\);?\s*\}\);\s*return;?\s*\}\s*\}/,
       (_, T, q, j, W, N, B, U, z, uE, Ts) =>
         `onChest:(${T},${q})=>{const ${j}=${W},${N}=${B}=>${B}.filter(${U}=>{const ${z}=${j}.runItems.slots.get(${U}.slot);return!${z}||${z}.item===${U}.item});if(globalThis.__RO_MOD?.wantsAutoChest?.(${j})){queueMicrotask(()=>{${W}!==${j}||${j}.state!=="levelup"||globalThis.__RO_MOD.handleChest(${j},${T},()=>${Ts}())});return}if(${j}.autoChest){const ${B}=${N}(${T});if(${B}.length){queueMicrotask(()=>{${W}!==${j}||${j}.state!=="levelup"||(${j}.chooseChest(${uE}(${j},${B})),${j}.state!=="levelup"&&${Ts}())});return}}`
     )
