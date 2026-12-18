@@ -152,6 +152,7 @@
     globalBonusStat: 0,
     globalBonusTalent: 0,
     fabMode: "hide",
+    padHotkey: "l3r3",
   };
 
   function clampNum(v, min, max, fallback) {
@@ -180,6 +181,7 @@
         globalBonusStat: Math.floor(clampNum(raw.globalBonusStat, 0, 99999, 0)),
         globalBonusTalent: Math.floor(clampNum(raw.globalBonusTalent, 0, 9999, 0)),
         fabMode: raw.fabMode === "show" || raw.fabMode === "auto" ? raw.fabMode : "hide",
+        padHotkey: raw.padHotkey === "lbview" || raw.padHotkey === "off" ? raw.padHotkey : "l3r3",
       };
     } catch {
       return { ...DEFAULT_CFG };
@@ -1553,6 +1555,7 @@
     shouldSkipDropReveal: () => !!(farmRuntime.running && farmCfg.skipDropReveal),
     onAutoFarmRunOver: (g, win, abandoned) => onAutoFarmRunOver(g, win, abandoned),
     isAutoFarmActive: () => !!farmRuntime.running,
+    isGamepadBlocked: () => isGamepadBlocked(),
     getBonusStat: (charObj) => {
       const target = charObj || activeChar;
       const charVal = Math.floor(Number(target && target._modBonusStat) || 0);
@@ -1779,6 +1782,11 @@
       "#rm-fab .rm-fab-dot{width:6px;height:6px;border-radius:50%;background:#4ade80;display:none}",
       "#rm-fab.farming .rm-fab-dot{display:inline-block}",
       "#rm-fab[hidden]{display:none}",
+      "#ro-local-mod .rm-pad-focus{outline:2px solid #60a5fa!important;outline-offset:1px;box-shadow:0 0 0 3px rgba(96,165,250,.28)!important}",
+      "#ro-local-mod .rm-pad-adjust{outline:2px solid #f59e0b!important;outline-offset:1px;box-shadow:0 0 0 3px rgba(245,158,11,.35)!important;background:rgba(245,158,11,.14)!important}",
+      "#ro-local-mod .rm-pad-bar{display:none;align-items:center;gap:10px;flex-wrap:wrap;padding:6px 12px;border-top:1px solid rgba(148,163,184,.2);background:rgba(15,19,28,.92);border-radius:0 0 10px 10px;font-size:11px;color:#cbd5e1}",
+      "#ro-local-mod .rm-pad-bar.show{display:flex}",
+      "#ro-local-mod .rm-pad-k{display:inline-block;padding:1px 5px;border-radius:4px;background:rgba(96,165,250,.2);border:1px solid rgba(96,165,250,.45);color:#bfdbfe;font-weight:700;font-size:10px;margin-right:3px}",
     ].join("");
     document.head.appendChild(style);
   }
@@ -2687,6 +2695,18 @@
         </div>
       </div>
       <div class="rm-group">
+        <div class="rm-sec">Xbox 搖桿呼叫與操作</div>
+        <div class="rm-muted">面板開啟時會自動鎖住底層角色移動。操作：<b>LB/RB</b> 換分頁 · <b>十字鍵/左搖桿</b> 移動焦點 · <b>右搖桿</b> 捲動 · <b>A</b> 確認／調整下拉與數字（左右微調、LT/RT 大步加減）· <b>B</b> 返回／關閉 · <b>Y</b> 立即重整或開關掛機。</div>
+        <div class="rm-row">
+          <span>搖桿呼叫／關閉熱鍵</span>
+          <div class="rm-row" style="gap:4px">
+            <button type="button" class="rm-btn xs ${cfg.padHotkey === "l3r3" ? "" : "sub"}" data-pad-hotkey="l3r3">L3 + R3（預設）</button>
+            <button type="button" class="rm-btn xs ${cfg.padHotkey === "lbview" ? "" : "sub"}" data-pad-hotkey="lbview">LB + View</button>
+            <button type="button" class="rm-btn xs ${cfg.padHotkey === "off" ? "" : "sub"}" data-pad-hotkey="off">停用</button>
+          </div>
+        </div>
+      </div>
+      <div class="rm-group">
         <div class="rm-sec">防呆安全還原</div>
         <div class="rm-muted">每次透過本修改器套用存檔變更前，都會自動保留修改前的完整快照。</div>
         <div class="rm-row">
@@ -3018,6 +3038,7 @@
         ${statusMsg ? `<div class="rm-msg">${esc(statusMsg)}</div>` : ""}
         ${bodyHtml}
       </div>
+      <div class="rm-pad-bar${padState.active ? " show" : ""}" id="rm-pad-bar"></div>
     `;
     bindPanelEvents();
 
@@ -3028,6 +3049,10 @@
         const sid = el.dataset.scrollId;
         if (sid && savedInnerScrolls.has(sid)) el.scrollTop = savedInnerScrolls.get(sid);
       });
+    }
+    if (padState.active) {
+      restorePadFocus(resetScroll);
+      renderPadBar();
     }
   }
 
@@ -3970,6 +3995,12 @@
         setStatus("已更新浮動「MOD」按鈕顯示模式。");
       });
     });
+    panelEl.querySelectorAll("[data-pad-hotkey]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        api.set({ padHotkey: btn.dataset.padHotkey });
+        setStatus("已即時更新 Xbox 搖桿呼叫熱鍵。");
+      });
+    });
     panelEl.querySelector("#rm-restore-snap")?.addEventListener("click", () => {
       if (restoreLastSnapshot()) {
         setStatus("已還原修改前的存檔備份，重新整理中…");
@@ -4082,6 +4113,420 @@
     return fabEl;
   }
 
+  const PANEL_TAB_IDS = ["live", "auto", "farm", "char", "gear", "spawn", "acc", "transfer"];
+  const padState = {
+    active: false,
+    adjusting: false,
+    focusedEl: null,
+    focusKey: "",
+    focusIdx: 0,
+    blockUntil: 0,
+    lastToggleAt: 0,
+    prevCombo: false,
+    prevBtns: new Uint8Array(20),
+    repeatDir: "",
+    repeatAt: 0,
+    triggerRepeatDir: 0,
+    triggerRepeatAt: 0,
+  };
+
+  function isGamepadBlocked() {
+    if (panelEl && !panelEl.hidden) return true;
+    return performance.now() < padState.blockUntil;
+  }
+
+  function getPadFocusables() {
+    if (!panelEl || panelEl.hidden) return [];
+    const body = panelEl.querySelector(".rm-body");
+    if (!body) return [];
+    const nodes = body.querySelectorAll("button, input:not([type=hidden]), select");
+    const out = [];
+    for (const el of nodes) {
+      if (el.disabled || el.hidden) continue;
+      if (el.offsetParent === null) continue;
+      out.push(el);
+    }
+    return out;
+  }
+
+  function padKeyForEl(el) {
+    if (!el) return "";
+    if (el.id) return "#" + el.id;
+    const ds = el.dataset;
+    if (ds) {
+      const keys = Object.keys(ds).sort();
+      if (keys.length) return el.tagName + ":" + keys.map((k) => k + "=" + ds[k]).join("&");
+    }
+    return "";
+  }
+
+  function padVisualHost(el) {
+    if (!el) return null;
+    if (el.tagName === "INPUT" && el.type === "checkbox") {
+      const lbl = el.closest("label");
+      if (lbl) return lbl;
+    }
+    return el;
+  }
+
+  function clearPadFocusClasses() {
+    if (!panelEl) return;
+    panelEl.querySelectorAll(".rm-pad-focus, .rm-pad-adjust").forEach((n) => {
+      n.classList.remove("rm-pad-focus", "rm-pad-adjust");
+    });
+  }
+
+  function setPadFocus(el, scrollInto = true) {
+    clearPadFocusClasses();
+    padState.focusedEl = el || null;
+    if (!el) {
+      padState.adjusting = false;
+      renderPadBar();
+      return;
+    }
+    const list = getPadFocusables();
+    const idx = list.indexOf(el);
+    padState.focusIdx = idx >= 0 ? idx : 0;
+    padState.focusKey = padKeyForEl(el);
+    const host = padVisualHost(el);
+    if (host) {
+      host.classList.add("rm-pad-focus");
+      if (padState.adjusting) host.classList.add("rm-pad-adjust");
+      if (scrollInto && typeof host.scrollIntoView === "function") {
+        try { host.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch {}
+      }
+    }
+    renderPadBar();
+  }
+
+  function restorePadFocus(resetToTop) {
+    const list = getPadFocusables();
+    if (!list.length) {
+      setPadFocus(null, false);
+      return;
+    }
+    if (resetToTop) {
+      padState.adjusting = false;
+      setPadFocus(list[0], false);
+      return;
+    }
+    let found = null;
+    if (padState.focusKey) {
+      found = list.find((el) => padKeyForEl(el) === padState.focusKey) || null;
+    }
+    if (!found) {
+      found = list[Math.max(0, Math.min(list.length - 1, padState.focusIdx))] || list[0];
+    }
+    padState.adjusting = false;
+    setPadFocus(found, false);
+  }
+
+  function renderPadBar() {
+    if (!panelEl) return;
+    const bar = panelEl.querySelector("#rm-pad-bar");
+    if (!bar) return;
+    bar.classList.toggle("show", !!padState.active);
+    if (!padState.active) return;
+    const k = (btn, txt) => `<span><span class="rm-pad-k">${btn}</span>${txt}</span>`;
+    const el = padState.focusedEl;
+    if (padState.adjusting && el) {
+      if (el.tagName === "SELECT") {
+        bar.innerHTML = [k("方向鍵", "切換選項"), k("A / B", "完成調整")].join("");
+        return;
+      }
+      if (el.tagName === "INPUT" && el.type === "number") {
+        bar.innerHTML = [k("左 / 右", "微調"), k("LT / RT", "大步加減"), k("A / B", "套用並完成")].join("");
+        return;
+      }
+    }
+    const items = [
+      k("LB / RB", "換分頁"),
+      k("方向鍵", "移動"),
+      k("A", el && (el.tagName === "SELECT" || (el.tagName === "INPUT" && el.type === "number")) ? "進入調整" : "確認"),
+      k("B", "關閉"),
+      k("右搖桿", "捲動"),
+    ];
+    if (pendingReloadCount > 0) items.push(k("Y", "立即重整套用"));
+    else if (activeTab === "farm") items.push(k("Y", farmRuntime.running ? "停止掛機" : "開始掛機"));
+    bar.innerHTML = items.join("");
+  }
+
+  function movePadFocus(dir) {
+    const list = getPadFocusables();
+    if (!list.length) return;
+    const cur = padState.focusedEl && list.includes(padState.focusedEl) ? padState.focusedEl : null;
+    if (!cur) {
+      setPadFocus(list[0], true);
+      return;
+    }
+    const curIdx = list.indexOf(cur);
+    const curRect = padVisualHost(cur).getBoundingClientRect();
+    const cx = curRect.left + curRect.width / 2;
+    const cy = curRect.top + curRect.height / 2;
+
+    if (dir === "left" || dir === "right") {
+      // 同列優先左右移動，找不到則按順序前後移動
+      let best = null;
+      let bestDist = Infinity;
+      for (const el of list) {
+        if (el === cur) continue;
+        const r = padVisualHost(el).getBoundingClientRect();
+        const ex = r.left + r.width / 2;
+        const ey = r.top + r.height / 2;
+        if (Math.abs(ey - cy) > 24) continue;
+        const dx = dir === "right" ? ex - cx : cx - ex;
+        if (dx <= 4) continue;
+        if (dx < bestDist) {
+          bestDist = dx;
+          best = el;
+        }
+      }
+      if (best) {
+        setPadFocus(best, true);
+      } else {
+        const nextIdx = dir === "right" ? Math.min(list.length - 1, curIdx + 1) : Math.max(0, curIdx - 1);
+        setPadFocus(list[nextIdx], true);
+      }
+      return;
+    }
+
+    // 上／下：2D 空間尋找上一排或下一排最近元件
+    let best = null;
+    let bestScore = Infinity;
+    for (const el of list) {
+      if (el === cur) continue;
+      const r = padVisualHost(el).getBoundingClientRect();
+      const ex = r.left + r.width / 2;
+      const ey = r.top + r.height / 2;
+      const dy = dir === "down" ? ey - cy : cy - ey;
+      if (dy <= 10) continue;
+      const score = dy * 2.4 + Math.abs(ex - cx);
+      if (score < bestScore) {
+        bestScore = score;
+        best = el;
+      }
+    }
+    if (best) {
+      setPadFocus(best, true);
+    } else {
+      const nextIdx = dir === "down" ? Math.min(list.length - 1, curIdx + 1) : Math.max(0, curIdx - 1);
+      setPadFocus(list[nextIdx], true);
+    }
+  }
+
+  function stepPadAdjust(delta, big) {
+    const el = padState.focusedEl;
+    if (!el) return;
+    if (el.tagName === "SELECT") {
+      const len = el.options ? el.options.length : 0;
+      if (!len) return;
+      const step = big ? 5 : 1;
+      const next = Math.max(0, Math.min(len - 1, el.selectedIndex + delta * step));
+      if (next !== el.selectedIndex) {
+        el.selectedIndex = next;
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        // 若 change 觸發 renderPanel()，重新鎖定同一 select 並維持調整狀態
+        const list = getPadFocusables();
+        const same = padState.focusKey ? list.find((n) => padKeyForEl(n) === padState.focusKey) : null;
+        if (same && same.tagName === "SELECT") {
+          padState.adjusting = true;
+          setPadFocus(same, true);
+        }
+      }
+      return;
+    }
+    if (el.tagName === "INPUT" && el.type === "number") {
+      const stepAttr = Number(el.step);
+      const baseStep = Number.isFinite(stepAttr) && stepAttr > 0 ? stepAttr : 1;
+      const inc = baseStep * (big ? 10 : 1) * delta;
+      const cur = Number(el.value);
+      let next = (Number.isFinite(cur) ? cur : 0) + inc;
+      const minAttr = el.min !== "" ? Number(el.min) : -Infinity;
+      const maxAttr = el.max !== "" ? Number(el.max) : Infinity;
+      if (Number.isFinite(minAttr)) next = Math.max(minAttr, next);
+      if (Number.isFinite(maxAttr)) next = Math.min(maxAttr, next);
+      const decimals = String(baseStep).includes(".") ? String(baseStep).split(".")[1].length : 0;
+      el.value = decimals > 0 ? Number(next.toFixed(decimals)).toString() : String(Math.round(next));
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  }
+
+  function exitPadAdjust(commit) {
+    const el = padState.focusedEl;
+    padState.adjusting = false;
+    if (commit && el && el.tagName === "INPUT" && el.type === "number") {
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    if (el && el.isConnected) setPadFocus(el, false);
+    else restorePadFocus(false);
+  }
+
+  function handlePadScroll(ry) {
+    if (!panelEl || panelEl.hidden) return;
+    const speed = ry * 14;
+    const el = padState.focusedEl;
+    const inner = el ? el.closest("[data-scroll-id]") : null;
+    if (inner && inner.scrollHeight > inner.clientHeight + 2) {
+      const before = inner.scrollTop;
+      inner.scrollTop += speed;
+      if (Math.abs(inner.scrollTop - before) > 0.5) return;
+    }
+    const body = panelEl.querySelector(".rm-body");
+    if (body) body.scrollTop += speed;
+  }
+
+  function pickActiveGamepad() {
+    if (typeof navigator === "undefined" || typeof navigator.getGamepads !== "function") return null;
+    const pads = navigator.getGamepads();
+    if (!pads) return null;
+    let fallback = null;
+    for (let i = 0; i < pads.length; i++) {
+      const p = pads[i];
+      if (!p || !p.connected || !p.buttons || p.buttons.length < 12) continue;
+      if (p.mapping === "standard") return p;
+      if (!fallback) fallback = p;
+    }
+    return fallback;
+  }
+
+  function pollGamepadLoop() {
+    requestAnimationFrame(pollGamepadLoop);
+    const gp = pickActiveGamepad();
+    if (!gp) {
+      padState.prevCombo = false;
+      padState.prevBtns.fill(0);
+      return;
+    }
+    const now = performance.now();
+    const isDown = (idx) => !!(gp.buttons[idx] && (gp.buttons[idx].pressed || gp.buttons[idx].value > 0.55));
+    const curBtns = new Uint8Array(20);
+    for (let i = 0; i < Math.min(20, gp.buttons.length); i++) curBtns[i] = isDown(i) ? 1 : 0;
+    const just = (idx) => curBtns[idx] === 1 && padState.prevBtns[idx] === 0;
+
+    // 1. 檢查呼叫／關閉熱鍵
+    let comboDown = false;
+    if (cfg.padHotkey === "l3r3") comboDown = curBtns[10] === 1 && curBtns[11] === 1;
+    else if (cfg.padHotkey === "lbview") comboDown = curBtns[4] === 1 && curBtns[8] === 1;
+
+    if (comboDown && !padState.prevCombo && now - padState.lastToggleAt > 380) {
+      padState.lastToggleAt = now;
+      padState.prevCombo = true;
+      padState.prevBtns.set(curBtns);
+      const willShow = !panelEl || panelEl.hidden;
+      padState.active = true;
+      padState.adjusting = false;
+      togglePanel(willShow);
+      if (willShow) {
+        restorePadFocus(true);
+      } else {
+        padState.blockUntil = now + 260;
+      }
+      return;
+    }
+    padState.prevCombo = comboDown;
+
+    // 面板未開啟時不處理任何操作，只更新前幀按鍵狀態
+    if (!panelEl || panelEl.hidden) {
+      padState.prevBtns.set(curBtns);
+      return;
+    }
+
+    // 偵測到任何搖桿輸入時自動啟用搖桿焦點與底部提示列
+    const lx = (gp.axes && gp.axes[0]) || 0;
+    const ly = (gp.axes && gp.axes[1]) || 0;
+    const ry = (gp.axes && gp.axes[3]) || 0;
+    const anyBtn = curBtns.some((v) => v === 1);
+    if (!padState.active && (anyBtn || Math.abs(lx) > 0.45 || Math.abs(ly) > 0.45 || Math.abs(ry) > 0.25)) {
+      padState.active = true;
+      restorePadFocus(false);
+    }
+
+    // 2. 右蘑菇頭捲動
+    if (Math.abs(ry) > 0.22) {
+      handlePadScroll(ry);
+    }
+
+    // 3. 方向鍵／左蘑菇頭（支援連發）
+    let dir = "";
+    if (curBtns[12] || ly < -0.5) dir = "up";
+    else if (curBtns[13] || ly > 0.5) dir = "down";
+    else if (curBtns[14] || lx < -0.5) dir = "left";
+    else if (curBtns[15] || lx > 0.5) dir = "right";
+
+    if (dir) {
+      const fire = dir !== padState.repeatDir || now >= padState.repeatAt;
+      if (fire) {
+        padState.repeatAt = dir !== padState.repeatDir ? now + 320 : now + 105;
+        padState.repeatDir = dir;
+        if (padState.adjusting) {
+          if (dir === "left" || dir === "up") stepPadAdjust(-1, false);
+          else stepPadAdjust(1, false);
+        } else {
+          movePadFocus(dir);
+        }
+      }
+    } else {
+      padState.repeatDir = "";
+      padState.repeatAt = 0;
+    }
+
+    // 4. 調整模式下的 LT / RT 大步加減（支援連發）
+    if (padState.adjusting) {
+      const trigDir = curBtns[7] ? 1 : (curBtns[6] ? -1 : 0);
+      if (trigDir !== 0) {
+        if (trigDir !== padState.triggerRepeatDir || now >= padState.triggerRepeatAt) {
+          padState.triggerRepeatAt = trigDir !== padState.triggerRepeatDir ? now + 280 : now + 95;
+          padState.triggerRepeatDir = trigDir;
+          stepPadAdjust(trigDir, true);
+        }
+      } else {
+        padState.triggerRepeatDir = 0;
+        padState.triggerRepeatAt = 0;
+      }
+      if (just(0) || just(1)) {
+        exitPadAdjust(true);
+      }
+      padState.prevBtns.set(curBtns);
+      return;
+    }
+
+    // 5. 一般模式按鍵：LB / RB 換頁、A 確認、B 關閉、Y 快捷
+    if (just(4) || just(5)) {
+      const step = just(5) ? 1 : -1;
+      const curIdx = PANEL_TAB_IDS.indexOf(activeTab);
+      const nextIdx = (curIdx + step + PANEL_TAB_IDS.length) % PANEL_TAB_IDS.length;
+      activeTab = PANEL_TAB_IDS[nextIdx];
+      statusMsg = "";
+      padState.adjusting = false;
+      padState.focusKey = "";
+      padState.focusIdx = 0;
+      renderPanel({ resetScroll: true });
+    } else if (just(0)) {
+      const el = padState.focusedEl && padState.focusedEl.isConnected ? padState.focusedEl : getPadFocusables()[0];
+      if (el) {
+        if (el.tagName === "SELECT" || (el.tagName === "INPUT" && el.type === "number")) {
+          padState.adjusting = true;
+          setPadFocus(el, true);
+        } else {
+          el.click();
+        }
+      }
+    } else if (just(1)) {
+      padState.blockUntil = now + 260;
+      togglePanel(false);
+    } else if (just(3)) {
+      const reloadBtn = panelEl.querySelector("#rm-reload-now");
+      if (reloadBtn) {
+        reloadBtn.click();
+      } else if (activeTab === "farm") {
+        const farmBtn = panelEl.querySelector("#rm-farm-stop") || panelEl.querySelector("#rm-farm-start");
+        if (farmBtn) farmBtn.click();
+      }
+    }
+
+    padState.prevBtns.set(curBtns);
+  }
+
   function ensurePanel() {
     if (panelEl) return panelEl;
     ensureStyles();
@@ -4092,6 +4537,10 @@
       panelEl.addEventListener(ev, (e) => {
         if (ev === "keydown" && (e.key === "F9" || e.key === "Escape")) return;
         e.stopPropagation();
+        if (ev === "mousedown" && padState.adjusting) {
+          padState.adjusting = false;
+          renderPadBar();
+        }
       }, ev === "touchstart" ? { passive: true } : undefined);
     });
     document.body.appendChild(panelEl);
@@ -4107,8 +4556,15 @@
       statusMsg = "";
       syncSelectedCharToLoggedIn();
       renderPanel();
+    } else {
+      padState.adjusting = false;
+      padState.blockUntil = Math.max(padState.blockUntil, performance.now() + 220);
     }
     updateFabVisual();
+  }
+
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(pollGamepadLoop);
   }
 
   // 手機／平板三指輕點備援手勢（即使隱藏浮動按鈕也能叫出面板）

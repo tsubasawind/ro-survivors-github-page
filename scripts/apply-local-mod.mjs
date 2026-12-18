@@ -393,6 +393,18 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
+  // 21. 搖桿支援：修改面板開啟或剛關閉緩衝期內，攔截遊戲底層搖桿輸入
+  results.push(
+    applyReplace(
+      out,
+      "搖桿支援：面板開啟時攔截底層搖桿",
+      /([a-zA-Z_$][\w$]*)=performance\.now\(\);const ([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)\.gamepad\?([a-zA-Z_$][\w$]*)\(\):null;if\(!\2\)\{([a-zA-Z_$][\w$]*)\.move\.x=\5\.move\.y=\5\.look\.x=\5\.look\.y=0,/,
+      (_, iv, a, Be, dN, _t) =>
+        `${iv}=performance.now();const ${a}=${Be}.gamepad&&!globalThis.__RO_MOD?.isGamepadBlocked?.()?${dN}():null;if(!${a}){${_t}.move.x=${_t}.move.y=${_t}.look.x=${_t}.look.y=0,`
+    )
+  );
+  out = results.at(-1).code;
+
   return { code: out, okCount: results.filter((r) => r.ok).length, total: results.length };
 }
 
