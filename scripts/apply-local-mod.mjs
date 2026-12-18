@@ -405,6 +405,30 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
+  // 22. 即時傷害監控：logDamage 串流掛鉤（紀錄近 5 秒滑動視窗 DPS）
+  results.push(
+    applyReplace(
+      out,
+      "即時傷害監控：logDamage 串流掛鉤",
+      /logDamage\(([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)=\3\)\{const ([a-zA-Z_$][\w$]*)=\3;if\(\6<=0\)return;const ([a-zA-Z_$][\w$]*)=\1\?\?"otros";([\s\S]{0,260}?)&&this\.dmgMax\.set\(([a-zA-Z_$][\w$]*),\5\)\}/,
+      (_, e, t, s, n, o, i, r, mid, c) =>
+        `logDamage(${e},${t},${s},${n},${o}=${s}){const ${i}=${s};if(${i}<=0)return;const ${r}=${e}??"otros";${mid}&&this.dmgMax.set(${c},${o}),globalThis.__RO_MOD?.onDamageLog?.(this,${r},${t},${i},${o})}`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 23. 即時傷害監控：對 Boss／世界王專屬傷害掛鉤
+  results.push(
+    applyReplace(
+      out,
+      "即時傷害監控：對王專屬傷害掛鉤",
+      /this\.logDamage\(([a-zA-Z_$][\w$]*)\.src,\1\.part\?\?"Golpe",([a-zA-Z_$][\w$]*)-([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)\.hp,\2\),\3&&this\.logDamage\("provoke","Golpe",\3,\4\.hp\)\}\4\.def\.boss==="mvp"&&!\4\.trap&&\(this\.mvpDealt\+=\2\)/,
+      (_, s, y, C, e) =>
+        `this.logDamage(${s}.src,${s}.part??"Golpe",${y}-${C},${e}.hp,${y}),${C}&&this.logDamage("provoke","Golpe",${C},${e}.hp)}${e}.def.boss&&!${e}.trap&&globalThis.__RO_MOD?.onBossDamage?.(this,${s}.src,${s}.part??"Golpe",${y}-${C},${C},${e}.def.boss),${e}.def.boss==="mvp"&&!${e}.trap&&(this.mvpDealt+=${y})`
+    )
+  );
+  out = results.at(-1).code;
+
   return { code: out, okCount: results.filter((r) => r.ok).length, total: results.length };
 }
 

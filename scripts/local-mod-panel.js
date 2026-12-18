@@ -3,6 +3,8 @@
   const AUTO_KEY = "ro-survivors.local-mod.auto.v1";
   const FARM_KEY = "ro-survivors.local-mod.farm.v1";
   const FAB_POS_KEY = "ro-survivors.local-mod.fab.v1";
+  const DPS_POS_KEY = "ro-survivors.local-mod.dps.pos.v1";
+  const REPORTS_KEY = "ro-survivors.local-mod.dps-reports.v1";
   const BACKUP_KEY = "ro-survivors.local-mod.last-backup.v1";
   const CHARS_KEY = "ro-survivors.characters.v1";
   const ACCOUNT_KEY = "ro-survivors.account.v1";
@@ -153,6 +155,7 @@
     globalBonusTalent: 0,
     fabMode: "hide",
     padHotkey: "l3r3",
+    showDpsHud: false,
   };
 
   function clampNum(v, min, max, fallback) {
@@ -182,6 +185,7 @@
         globalBonusTalent: Math.floor(clampNum(raw.globalBonusTalent, 0, 9999, 0)),
         fabMode: raw.fabMode === "show" || raw.fabMode === "auto" ? raw.fabMode : "hide",
         padHotkey: raw.padHotkey === "lbview" || raw.padHotkey === "off" ? raw.padHotkey : "l3r3",
+        showDpsHud: !!raw.showDpsHud,
       };
     } catch {
       return { ...DEFAULT_CFG };
@@ -1267,6 +1271,7 @@
   }
 
   function onAutoFarmRunOver(game, win, abandoned) {
+    try { recordCombatReport(game, win, abandoned); } catch {}
     if (!farmRuntime.running) return;
     if (abandoned) {
       stopAutoFarm("偵測到手動放棄，已自動停止掛機。");
@@ -1556,6 +1561,8 @@
     onAutoFarmRunOver: (g, win, abandoned) => onAutoFarmRunOver(g, win, abandoned),
     isAutoFarmActive: () => !!farmRuntime.running,
     isGamepadBlocked: () => isGamepadBlocked(),
+    onDamageLog: (g, src, part, dmg, raw) => onDamageLog(g, src, part, dmg, raw),
+    onBossDamage: (g, src, part, mainDmg, provDmg, bossType) => onBossDamage(g, src, part, mainDmg, provDmg, bossType),
     getBonusStat: (charObj) => {
       const target = charObj || activeChar;
       const charVal = Math.floor(Number(target && target._modBonusStat) || 0);
@@ -1787,6 +1794,35 @@
       "#ro-local-mod .rm-pad-bar{display:none;align-items:center;gap:10px;flex-wrap:wrap;padding:6px 12px;border-top:1px solid rgba(148,163,184,.2);background:rgba(15,19,28,.92);border-radius:0 0 10px 10px;font-size:11px;color:#cbd5e1}",
       "#ro-local-mod .rm-pad-bar.show{display:flex}",
       "#ro-local-mod .rm-pad-k{display:inline-block;padding:1px 5px;border-radius:4px;background:rgba(96,165,250,.2);border:1px solid rgba(96,165,250,.45);color:#bfdbfe;font-weight:700;font-size:10px;margin-right:3px}",
+      "#rm-dps-hud{position:fixed;top:64px;left:16px;z-index:2147482998;width:min(365px,calc(100vw - 24px));max-height:calc(100vh - 88px);display:flex;flex-direction:column;background:rgba(15,20,30,.9);backdrop-filter:blur(8px);color:#e6eaf2;border:1px solid rgba(148,163,184,.28);border-radius:9px;box-shadow:0 10px 28px rgba(0,0,0,.5);font:12px/1.4 'Microsoft JhengHei','Noto Sans TC',system-ui,sans-serif;user-select:text}",
+      "#rm-dps-hud.wide{width:min(540px,calc(100vw - 24px))}",
+      "#rm-dps-hud[hidden]{display:none}",
+      "#rm-dps-hud *{box-sizing:border-box}",
+      "#rm-dps-hud .rd-head{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 10px;background:rgba(12,16,24,.92);border-bottom:1px solid rgba(148,163,184,.2);border-radius:9px 9px 0 0;cursor:move;user-select:none}",
+      "#rm-dps-hud .rd-title{font-weight:700;font-size:12px;color:#f8fafc;display:flex;align-items:center;gap:6px}",
+      "#rm-dps-hud .rd-btn{background:rgba(148,163,184,.18);color:#e2e8f0;border:none;border-radius:5px;padding:2px 7px;font-size:11px;font-weight:600;cursor:pointer}",
+      "#rm-dps-hud .rd-btn:hover{background:rgba(148,163,184,.3)}",
+      "#rm-dps-hud .rd-btn.on{background:#2563eb;color:#fff}",
+      "#rm-dps-hud .rd-btn.warn{background:#b45309;color:#fff}",
+      "#rm-dps-hud .rd-body{padding:8px 10px;overflow-y:auto;display:flex;flex-direction:column;gap:7px}",
+      "#rm-dps-hud .rd-row{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}",
+      "#rm-dps-hud .rd-kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:5px}",
+      "#rm-dps-hud .rd-kpi{background:rgba(30,41,59,.65);border:1px solid rgba(148,163,184,.15);border-radius:6px;padding:4px 7px;display:flex;flex-direction:column}",
+      "#rm-dps-hud .rd-kpi span{font-size:10px;color:#94a3b8}",
+      "#rm-dps-hud .rd-kpi b{font-size:13px;color:#f8fafc}",
+      "#rm-dps-hud .rd-sk{background:rgba(30,41,59,.55);border:1px solid rgba(148,163,184,.15);border-radius:6px;padding:5px 7px;cursor:pointer;display:flex;flex-direction:column;gap:3px}",
+      "#rm-dps-hud .rd-sk:hover{border-color:rgba(96,165,250,.45)}",
+      "#rm-dps-hud .rd-bar-bg{height:4px;border-radius:99px;background:rgba(148,163,184,.18);overflow:hidden}",
+      "#rm-dps-hud .rd-bar-fill{height:100%;border-radius:99px;background:linear-gradient(90deg,#3b82f6,#38bdf8)}",
+      "#rm-dps-hud .rd-tags{display:flex;flex-wrap:wrap;gap:3px;font-size:10px}",
+      "#rm-dps-hud .rd-tag{padding:1px 5px;border-radius:4px;background:rgba(148,163,184,.18);color:#cbd5e1}",
+      "#rm-dps-hud .rd-tag.d{background:rgba(167,139,250,.22);color:#ddd6fe}",
+      "#rm-dps-hud .rd-tag.c{background:rgba(251,191,36,.18);color:#fde68a}",
+      "#rm-dps-hud .rd-tag.g{background:rgba(52,211,153,.18);color:#a7f3d0}",
+      "#rm-dps-hud .rd-sub{border-top:1px dashed rgba(148,163,184,.2);padding-top:4px;margin-top:2px;font-size:11px;color:#cbd5e1;display:flex;flex-direction:column;gap:2px}",
+      "#rm-dps-hud .rd-muted{color:#94a3b8;font-size:11px}",
+      "#rm-dps-hud .rd-cmp{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:7px;border:1px solid rgba(96,165,250,.38);border-radius:7px;background:rgba(15,23,42,.75)}",
+      "#rm-dps-hud .rd-mini{padding:5px 10px;font-size:11px;display:flex;align-items:center;justify-content:space-between;gap:8px}",
     ].join("");
     document.head.appendChild(style);
   }
@@ -2426,6 +2462,10 @@
         <div class="rm-muted">提示：前期可先開「必定 +1」優先把身上各技能的 +1 投射物／目標／數量抽滿（同武器同時有兩種 +1 會依剩餘次數輪流加權，按單張 Reroll 可直接切換），抽滿後再切「必出金卡」衝雙詞綴。</div>
         <label class="rm-chk"><input type="checkbox" data-cfg-chk="chestGold" ${cfg.chestGold ? "checked" : ""}>寶箱必出金卡（開啟後局內寶箱全部出金卡品質）</label>
         <label class="rm-chk"><input type="checkbox" data-cfg-chk="unlockAllStages" ${cfg.unlockAllStages ? "checked" : ""}>無視關卡門檻（所有關卡無視戰力、Job 等級與前置限制）</label>
+        <div class="rm-row" style="padding-top:4px;border-top:1px dashed rgba(148,163,184,.18)">
+          <label class="rm-chk"><input type="checkbox" data-cfg-chk="showDpsHud" ${cfg.showDpsHud ? "checked" : ""}>顯示即時傷害／DPS 小視窗（平時可按 F8 開關）</label>
+          <button type="button" class="rm-btn xs sub" id="rm-open-dps-history">開啟戰報／兩場對比</button>
+        </div>
       </div>
       <div class="rm-group">
         <div class="rm-sec">戰鬥屬性倍率（即時生效，戰鬥中可隨時調整）</div>
@@ -3121,9 +3161,16 @@
 
     panelEl.querySelectorAll("[data-cfg-chk]").forEach((el) => {
       el.addEventListener("change", () => {
-        api.set({ [el.dataset.cfgChk]: el.checked });
+        const key = el.dataset.cfgChk;
+        api.set({ [key]: el.checked });
+        if (key === "showDpsHud") {
+          toggleDpsHud(el.checked);
+        }
         setStatus("已即時更新設定。");
       });
+    });
+    panelEl.querySelector("#rm-open-dps-history")?.addEventListener("click", () => {
+      openDpsHistoryView();
     });
     panelEl.querySelectorAll("[data-rarity-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -4594,8 +4641,744 @@
     }
   }
 
+  // ---------- 即時傷害監控小視窗（DPS Meter）＋ 歷史戰報與兩場對比 ----------
+  const dpsRecordedGames = new WeakSet();
+  const dpsTracker = {
+    game: null,
+    recent: new Map(),      // skillId -> [{ sec, dmg }]
+    bossTotal: new Map(),   // skillId -> number
+    bossSince: new Map(),   // skillId -> gameTime
+    bossRecent: new Map(),  // skillId -> [{ sec, dmg }]
+    bossParts: new Map(),   // skillId -> Map<part, number>
+  };
+  const dpsUi = {
+    el: null,
+    visible: false,
+    minimized: false,
+    view: "live",           // "live" | "history"
+    scope: "all",           // "all" | "boss"
+    metric: "eff",          // "eff" | "avg" | "recent" | "total"
+    expandedSkill: "",
+    expandedReportId: "",
+    compareA: "",
+    compareB: "",
+    timer: 0,
+    drag: null,
+    clearArmedUntil: 0,
+  };
+
+  function ensureDpsTrackerGame(g) {
+    if (!g || typeof g !== "object") return;
+    if (dpsTracker.game !== g) {
+      dpsTracker.game = g;
+      dpsTracker.recent = new Map();
+      dpsTracker.bossTotal = new Map();
+      dpsTracker.bossSince = new Map();
+      dpsTracker.bossRecent = new Map();
+      dpsTracker.bossParts = new Map();
+      if (cfg.showDpsHud && !dpsUi.visible) {
+        toggleDpsHud(true);
+      }
+    }
+  }
+
+  function pushBucket(map, src, sec, dmg) {
+    let arr = map.get(src);
+    if (!arr) { arr = []; map.set(src, arr); }
+    const last = arr.length ? arr[arr.length - 1] : null;
+    if (last && last.sec === sec) last.dmg += dmg;
+    else arr.push({ sec, dmg });
+    const minSec = sec - 6;
+    while (arr.length && arr[0].sec < minSec) arr.shift();
+  }
+
+  function sumRecent5s(map, src, curSec) {
+    const arr = map.get(src);
+    if (!arr || !arr.length) return 0;
+    const minSec = curSec - 4;
+    let s = 0;
+    for (let i = arr.length - 1; i >= 0; i--) {
+      if (arr[i].sec < minSec) break;
+      s += arr[i].dmg;
+    }
+    return s / 5;
+  }
+
+  function onDamageLog(g, src, part, dmg) {
+    if (!g || !(dmg > 0)) return;
+    ensureDpsTrackerGame(g);
+    const key = src || "otros";
+    const sec = Math.floor(Number(g.time) || 0);
+    pushBucket(dpsTracker.recent, key, sec, dmg);
+  }
+
+  function onBossDamage(g, src, part, mainDmg, provDmg) {
+    if (!g) return;
+    ensureDpsTrackerGame(g);
+    const t = Number(g.time) || 0;
+    const sec = Math.floor(t);
+    const addOne = (k, pName, val) => {
+      if (!(val > 0)) return;
+      const key = k || "otros";
+      if (!dpsTracker.bossSince.has(key)) dpsTracker.bossSince.set(key, t);
+      dpsTracker.bossTotal.set(key, (dpsTracker.bossTotal.get(key) || 0) + val);
+      pushBucket(dpsTracker.bossRecent, key, sec, val);
+      let pm = dpsTracker.bossParts.get(key);
+      if (!pm) { pm = new Map(); dpsTracker.bossParts.set(key, pm); }
+      pm.set(pName, (pm.get(pName) || 0) + val);
+    };
+    addOne(src, part || "Golpe", mainDmg);
+    if (provDmg > 0) addOne("provoke", "Golpe", provDmg);
+  }
+
+  function fmtNum(n) {
+    const v = Number(n) || 0;
+    if (v >= 1e9) return (v / 1e9).toFixed(2) + "B";
+    if (v >= 1e6) return (v / 1e6).toFixed(2) + "M";
+    if (v >= 1e4) return (v / 1e3).toFixed(1) + "K";
+    return Math.round(v).toLocaleString("en-US");
+  }
+
+  function fmtDur(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return String(m).padStart(2, "0") + ":" + String(r).padStart(2, "0");
+  }
+
+  function getDpsSkillName(id) {
+    if (!id || id === "otros") return "其他 / 反擊與觸發";
+    if (id === "provoke") return "挑釁（增傷貢獻）";
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    if (bridge && bridge.skills && bridge.skills[id] && bridge.skills[id].name) return bridge.skills[id].name;
+    return String(id);
+  }
+
+  function getDpsStageName(stageId) {
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    if (bridge && stageId === bridge.worldBossStage) return "世界王：蟻穴 (Maya)";
+    if (bridge && stageId === bridge.arenaId) return "全 MVP 挑戰副本";
+    if (bridge && typeof bridge.stageName === "function") {
+      try { const n = bridge.stageName(stageId); if (n) return n; } catch {}
+    }
+    return stageId || "未知副本";
+  }
+
+  function buildSkillBoostInfo(g, sid) {
+    const tags = [];
+    const details = [];
+    const w = Array.isArray(g.weapons) ? g.weapons.find((x) => x && x.id === sid) : null;
+    let deityLv = 0;
+    try {
+      if (g.runItems && typeof g.runItems.deityLevel === "function") deityLv = g.runItems.deityLevel(sid) || 0;
+    } catch {}
+    if (deityLv > 0) tags.push({ cls: "d", text: `神祇 Lv.${deityLv}` });
+
+    if (w) {
+      const up = w.up || {};
+      const parts = [];
+      if (up.targets > 0) parts.push(`+${up.targets}目標`);
+      if (up.count > 0) parts.push(`+${up.count}數量`);
+      if (up.dmg > 0) parts.push(`+${Math.round(up.dmg * 100)}%傷`);
+      if (up.cd > 0) parts.push(`+${Math.round(up.cd * 100)}%急速`);
+      if (up.area > 0) parts.push(`+${Math.round(up.area * 100)}%範圍`);
+      if (up.duration > 0) parts.push(`+${Math.round(up.duration * 100)}%持續`);
+      if (up.pierce > 0) parts.push(`+${up.pierce}穿透`);
+      let effN = 0;
+      if (Array.isArray(w.effects) && typeof w.effCount === "function") {
+        for (const ef of w.effects) {
+          try { if (w.effCount(ef.key) > 0) effN++; } catch {}
+        }
+      }
+      if (effN > 0) parts.push(`特效×${effN}`);
+      const rank = Math.max(0, (Number(w.rank) || 1) - 1);
+      if (rank > 0 || parts.length) {
+        tags.push({ cls: "c", text: `升卡×${rank}${parts.length ? "：" + parts.slice(0, 4).join("/") : ""}` });
+      }
+    }
+
+    const mod = g.loadout && g.loadout.mods ? g.loadout.mods[sid] : null;
+    if (mod) {
+      const gp = [];
+      if (mod.dmg > 0) gp.push(`+${Math.round(mod.dmg * 100)}%傷`);
+      if (mod.cd > 0) gp.push(`+${Math.round(mod.cd * 100)}%急速`);
+      if (mod.area > 0) gp.push(`+${Math.round(mod.area * 100)}%範圍`);
+      if (mod.count > 0) gp.push(`+${mod.count}數量`);
+      if (gp.length) tags.push({ cls: "g", text: `裝/寶/天賦 ${gp.join(" ")}` });
+    }
+    const talList = g.loadout && g.loadout.skillTalents ? g.loadout.skillTalents[sid] : null;
+    if (Array.isArray(talList)) {
+      for (const item of talList.slice(0, 6)) {
+        if (item && item.name) details.push(`${item.name}：${item.text || ""}`);
+      }
+    }
+    return { tags, details, deityLv, rank: w ? Math.max(0, (Number(w.rank) || 1) - 1) : 0 };
+  }
+
+  function buildChestSummary(g) {
+    const out = [];
+    if (!g || !g.runItems || !g.runItems.slots) return out;
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    for (const [slot, val] of g.runItems.slots.entries()) {
+      if (!val || !val.item) continue;
+      const cnt = Array.isArray(val.vals) ? val.vals.length : 1;
+      let label = ARTIFACT_LABELS[val.item] ? ARTIFACT_LABELS[val.item].split(" · ")[0] : "";
+      if (!label && bridge && bridge.chestItems && bridge.chestItems[val.item]) {
+        label = bridge.chestItems[val.item].name || val.item;
+      }
+      out.push(`${label || val.item}×${cnt}`);
+    }
+    return out;
+  }
+
+  function collectLiveDpsSnapshot(g, scope) {
+    if (!g || typeof g !== "object") return null;
+    const time = Math.max(0.1, Number(g.time) || 0);
+    const curSec = Math.floor(time);
+    const isBoss = scope === "boss";
+    const rows = [];
+    let grandTotal = 0;
+    let grandRecent = 0;
+
+    if (isBoss) {
+      for (const [sid, total] of dpsTracker.bossTotal.entries()) {
+        if (!(total > 0)) continue;
+        const since = dpsTracker.bossSince.get(sid) ?? 0;
+        const activeSec = Math.max(1, time - since);
+        const recent = sumRecent5s(dpsTracker.bossRecent, sid, curSec);
+        const pMap = dpsTracker.bossParts.get(sid);
+        const parts = pMap ? [...pMap.entries()].map(([k, v]) => ({ part: k, dmg: Math.round(v) })).sort((a, b) => b.dmg - a.dmg) : [];
+        let maxHit = 0;
+        if (g.dmgMax) {
+          for (const [mk, mv] of g.dmgMax.entries()) {
+            if (mk.startsWith(sid + "|") && mv > maxHit) maxHit = mv;
+          }
+        }
+        const boost = buildSkillBoostInfo(g, sid);
+        grandTotal += total;
+        grandRecent += recent;
+        rows.push({
+          id: sid,
+          name: getDpsSkillName(sid),
+          total: Math.round(total),
+          avgDps: total / time,
+          effDps: total / activeSec,
+          recentDps: recent,
+          maxHit: Math.round(maxHit),
+          activeSec: Math.round(activeSec),
+          parts,
+          tags: boost.tags,
+          details: boost.details,
+          deityLv: boost.deityLv,
+          rank: boost.rank,
+        });
+      }
+    } else if (g.dmgLog && typeof g.dmgLog.entries === "function") {
+      for (const [sid, pMap] of g.dmgLog.entries()) {
+        let total = 0;
+        const parts = [];
+        for (const [pk, pv] of pMap.entries()) {
+          total += pv;
+          parts.push({ part: pk, dmg: Math.round(pv) });
+        }
+        if (!(total > 0)) continue;
+        parts.sort((a, b) => b.dmg - a.dmg);
+        const since = (g.dmgSince && g.dmgSince.has(sid)) ? g.dmgSince.get(sid) : 0;
+        const activeSec = Math.max(1, time - since);
+        const recent = sumRecent5s(dpsTracker.recent, sid, curSec);
+        let maxHit = 0;
+        if (g.dmgMax) {
+          for (const [mk, mv] of g.dmgMax.entries()) {
+            if (mk.startsWith(sid + "|") && mv > maxHit) maxHit = mv;
+          }
+        }
+        const boost = buildSkillBoostInfo(g, sid);
+        grandTotal += total;
+        grandRecent += recent;
+        rows.push({
+          id: sid,
+          name: getDpsSkillName(sid),
+          total: Math.round(total),
+          avgDps: total / time,
+          effDps: total / activeSec,
+          recentDps: recent,
+          maxHit: Math.round(maxHit),
+          activeSec: Math.round(activeSec),
+          parts,
+          tags: boost.tags,
+          details: boost.details,
+          deityLv: boost.deityLv,
+          rank: boost.rank,
+        });
+      }
+    }
+
+    for (const r of rows) {
+      r.pct = grandTotal > 0 ? (r.total / grandTotal) * 100 : 0;
+    }
+    const bossTotalSum = [...dpsTracker.bossTotal.values()].reduce((a, b) => a + b, 0);
+    return {
+      time,
+      stageId: g.stageId || "",
+      stageName: getDpsStageName(g.stageId),
+      isWorldBoss: !!(g.wbRun || g.script?.worldRun),
+      wbPoints: g.wbRun ? Math.round(g.wbRun.earned || 0) : 0,
+      wbRank: g.wbRun && g.wbRun.state && g.wbRun.state.me ? g.wbRun.state.me.rank : null,
+      mvpDealt: Math.round(g.mvpDealt || bossTotalSum || 0),
+      kills: g.kills || 0,
+      grandTotal: Math.round(grandTotal),
+      grandAvgDps: grandTotal / time,
+      grandRecentDps: grandRecent,
+      bossTotalSum: Math.round(bossTotalSum),
+      bossAvgDps: bossTotalSum / time,
+      rows,
+      chests: buildChestSummary(g),
+    };
+  }
+
+  function loadDpsReports() {
+    const arr = readJson(REPORTS_KEY, []);
+    return Array.isArray(arr) ? arr : [];
+  }
+
+  function saveDpsReports(arr) {
+    try {
+      localStorage.setItem(REPORTS_KEY, JSON.stringify(arr.slice(0, 20)));
+    } catch {}
+  }
+
+  function recordCombatReport(g, win, abandoned) {
+    if (!g || typeof g !== "object" || dpsRecordedGames.has(g)) return;
+    if ((Number(g.time) || 0) < 3) return;
+    const snapAll = collectLiveDpsSnapshot(g, "all");
+    if (!snapAll || snapAll.grandTotal <= 0) return;
+    dpsRecordedGames.add(g);
+
+    const snapBoss = collectLiveDpsSnapshot(g, "boss");
+    const bossById = new Map((snapBoss ? snapBoss.rows : []).map((r) => [r.id, r]));
+    const ch = runChar || activeChar;
+    const now = new Date();
+    const pad2 = (x) => String(x).padStart(2, "0");
+    const timeLabel = `${pad2(now.getMonth() + 1)}/${pad2(now.getDate())} ${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+
+    const skills = snapAll.rows
+      .sort((a, b) => b.total - a.total)
+      .slice(0, 10)
+      .map((r) => {
+        const br = bossById.get(r.id);
+        return {
+          id: r.id,
+          name: r.name,
+          total: r.total,
+          pct: Number(r.pct.toFixed(1)),
+          avgDps: Math.round(r.avgDps),
+          effDps: Math.round(r.effDps),
+          maxHit: r.maxHit,
+          bossTotal: br ? br.total : 0,
+          bossEffDps: br ? Math.round(br.effDps) : 0,
+          tags: r.tags.map((t) => t.text),
+        };
+      });
+
+    const report = {
+      id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      at: timeLabel,
+      charName: (ch && ch.name) || "角色",
+      job: (g.jobLabel) || (ch && (ch.advancedJob || ch.promotion || ch.job)) || "",
+      stageId: snapAll.stageId,
+      stageName: snapAll.stageName,
+      isWorldBoss: snapAll.isWorldBoss,
+      wbPoints: snapAll.wbPoints,
+      wbRank: snapAll.wbRank,
+      win: !!win,
+      abandoned: !!abandoned,
+      duration: Math.round(snapAll.time),
+      kills: snapAll.kills,
+      totalDmg: snapAll.grandTotal,
+      avgDps: Math.round(snapAll.grandAvgDps),
+      bossTotal: snapAll.bossTotalSum,
+      bossDps: Math.round(snapAll.bossAvgDps),
+      chests: snapAll.chests,
+      skills,
+    };
+
+    const list = loadDpsReports();
+    list.unshift(report);
+    saveDpsReports(list);
+    if (dpsUi.visible && dpsUi.view === "history") renderDpsHud();
+  }
+
+  function applyDpsHudPos(left, top) {
+    if (!dpsUi.el) return;
+    const rect = dpsUi.el.getBoundingClientRect();
+    const w = rect.width || 340;
+    const cl = Math.max(4, Math.min(window.innerWidth - Math.min(w, 120), left));
+    const ct = Math.max(4, Math.min(window.innerHeight - 40, top));
+    dpsUi.el.style.left = cl + "px";
+    dpsUi.el.style.top = ct + "px";
+    dpsUi.el.style.right = "auto";
+  }
+
+  function ensureDpsHud() {
+    if (dpsUi.el || !document.body) return dpsUi.el;
+    ensureStyles();
+    const el = document.createElement("div");
+    el.id = "rm-dps-hud";
+    el.hidden = true;
+    ["mousedown", "pointerdown", "touchstart", "wheel"].forEach((ev) => {
+      el.addEventListener(ev, (e) => e.stopPropagation(), ev === "touchstart" ? { passive: true } : undefined);
+    });
+    document.body.appendChild(el);
+    dpsUi.el = el;
+
+    const saved = readJson(DPS_POS_KEY, null);
+    if (saved && Number.isFinite(saved.left) && Number.isFinite(saved.top)) {
+      applyDpsHudPos(saved.left, saved.top);
+    }
+
+    window.addEventListener("mousemove", (e) => {
+      if (!dpsUi.drag || !dpsUi.el) return;
+      applyDpsHudPos(dpsUi.drag.sl + (e.clientX - dpsUi.drag.sx), dpsUi.drag.st + (e.clientY - dpsUi.drag.sy));
+    });
+    window.addEventListener("mouseup", () => {
+      if (!dpsUi.drag || !dpsUi.el) return;
+      const r = dpsUi.el.getBoundingClientRect();
+      try { localStorage.setItem(DPS_POS_KEY, JSON.stringify({ left: Math.round(r.left), top: Math.round(r.top) })); } catch {}
+      dpsUi.drag = null;
+    });
+    window.addEventListener("touchmove", (e) => {
+      if (!dpsUi.drag || !dpsUi.el || !e.touches || !e.touches[0]) return;
+      const t = e.touches[0];
+      applyDpsHudPos(dpsUi.drag.sl + (t.clientX - dpsUi.drag.sx), dpsUi.drag.st + (t.clientY - dpsUi.drag.sy));
+    }, { passive: true });
+    window.addEventListener("touchend", () => {
+      if (!dpsUi.drag || !dpsUi.el) return;
+      const r = dpsUi.el.getBoundingClientRect();
+      try { localStorage.setItem(DPS_POS_KEY, JSON.stringify({ left: Math.round(r.left), top: Math.round(r.top) })); } catch {}
+      dpsUi.drag = null;
+    });
+    return el;
+  }
+
+  function renderDpsCompareBox(rA, rB) {
+    const diffPct = (a, b) => {
+      if (!(a > 0) && !(b > 0)) return "0%";
+      if (!(a > 0)) return "+∞";
+      const d = ((b - a) / a) * 100;
+      const sign = d > 0 ? "+" : "";
+      const col = d > 0 ? "#4ade80" : d < 0 ? "#f87171" : "#cbd5e1";
+      return `<span style="color:${col};font-weight:700">${sign}${d.toFixed(1)}%</span>`;
+    };
+    const colHtml = (tag, r) => `
+      <div style="display:flex;flex-direction:column;gap:4px">
+        <div style="font-weight:700;color:#93c5fd">[${tag}] ${esc(r.stageName)}</div>
+        <div class="rd-muted">${esc(r.at)} · ${esc(r.charName)} (${esc(r.job)}) · ${fmtDur(r.duration)}</div>
+        <div class="rd-row"><span>全場 DPS</span><b>${fmtNum(r.avgDps)}/s</b></div>
+        <div class="rd-row"><span>對王 DPS</span><b>${fmtNum(r.bossDps)}/s</b></div>
+        ${r.isWorldBoss ? `<div class="rd-row"><span>世界王討伐點</span><b>${fmtNum(r.wbPoints)}</b></div>` : ""}
+        <div style="border-top:1px dashed rgba(148,163,184,.2);padding-top:3px;display:flex;flex-direction:column;gap:2px">
+          ${r.skills.slice(0, 6).map((s) => `<div class="rd-row" style="font-size:11px"><span>${esc(s.name)} (${s.pct}%)</span><b>${fmtNum(s.effDps)}/s</b></div>`).join("")}
+        </div>
+        ${r.chests && r.chests.length ? `<div class="rd-muted">寶箱：${esc(r.chests.join(" · "))}</div>` : ""}
+      </div>
+    `;
+    return `
+      <div style="display:flex;flex-direction:column;gap:5px">
+        <div class="rd-row">
+          <span style="font-weight:700;color:#fde68a">兩場並排對比（B 相對於 A）</span>
+          <span style="font-size:11px">全場 DPS ${diffPct(rA.avgDps, rB.avgDps)} · 對王 DPS ${diffPct(rA.bossDps, rB.bossDps)}</span>
+          <button type="button" class="rd-btn" data-rd-act="clear-cmp">清除對比</button>
+        </div>
+        <div class="rd-cmp">${colHtml("場 A", rA)}${colHtml("場 B", rB)}</div>
+      </div>
+    `;
+  }
+
+  function renderDpsHud() {
+    if (!dpsUi.visible) return;
+    const el = ensureDpsHud();
+    if (!el) return;
+    el.hidden = false;
+    el.classList.toggle("wide", dpsUi.view === "history" && !dpsUi.minimized);
+
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    const g = (bridge && typeof bridge.getGame === "function" ? bridge.getGame() : null) || activeGame;
+    const snap = g ? collectLiveDpsSnapshot(g, dpsUi.scope) : null;
+
+    if (dpsUi.minimized) {
+      el.innerHTML = `
+        <div class="rd-head" id="rd-drag-head" title="按住拖曳">
+          <div class="rd-title">即時傷害 ${snap ? `<span style="color:#38bdf8">${fmtNum(snap.grandAvgDps)}/s</span>` : `<span class="rd-muted">待機</span>`}</div>
+          <div class="rd-row" style="gap:4px">
+            <button type="button" class="rd-btn" data-rd-act="min">展開</button>
+            <button type="button" class="rd-btn" data-rd-act="close">×</button>
+          </div>
+        </div>
+        ${snap ? `<div class="rd-mini"><span>近5秒 <b>${fmtNum(snap.grandRecentDps)}/s</b></span><span>對王 <b>${fmtNum(snap.bossAvgDps)}/s</b></span><span>${fmtDur(snap.time)}</span></div>` : ""}
+      `;
+      bindDpsHudEvents();
+      return;
+    }
+
+    const headHtml = `
+      <div class="rd-head" id="rd-drag-head" title="按住標題列拖曳移動 · F8 開關">
+        <div class="rd-title">即時傷害監控 <span class="rd-muted">F8</span></div>
+        <div class="rd-row" style="gap:4px">
+          <button type="button" class="rd-btn ${dpsUi.view === "live" ? "on" : ""}" data-rd-view="live">即時</button>
+          <button type="button" class="rd-btn ${dpsUi.view === "history" ? "on" : ""}" data-rd-view="history">戰報 (${loadDpsReports().length})</button>
+          <button type="button" class="rd-btn" data-rd-act="min" title="折疊為精簡條">─</button>
+          <button type="button" class="rd-btn" data-rd-act="close" title="關閉小視窗">×</button>
+        </div>
+      </div>
+    `;
+
+    let bodyHtml = "";
+    if (dpsUi.view === "live") {
+      if (!snap) {
+        bodyHtml = `<div class="rd-muted" style="padding:8px 2px">目前不在戰鬥中。進入副本或世界王後將自動即時顯示各技能 DPS、佔比與增幅拆解；也可點右上角「戰報」回看歷史紀錄。</div>`;
+      } else {
+        const sortKey = dpsUi.metric === "avg" ? "avgDps" : dpsUi.metric === "recent" ? "recentDps" : dpsUi.metric === "total" ? "total" : "effDps";
+        const sorted = [...snap.rows].sort((a, b) => b[sortKey] - a[sortKey]);
+        const metricLabel = dpsUi.metric === "avg" ? "全場 DPS" : dpsUi.metric === "recent" ? "近5秒 DPS" : dpsUi.metric === "total" ? "總傷" : "生效 DPS";
+
+        bodyHtml = `
+          <div class="rd-row">
+            <div class="rd-row" style="gap:3px">
+              <button type="button" class="rd-btn ${dpsUi.scope === "all" ? "on" : ""}" data-rd-scope="all">全部傷害</button>
+              <button type="button" class="rd-btn ${dpsUi.scope === "boss" ? "on" : ""}" data-rd-scope="boss">僅對王/世界王</button>
+            </div>
+            <div class="rd-row" style="gap:3px">
+              <button type="button" class="rd-btn ${dpsUi.metric === "eff" ? "on" : ""}" data-rd-metric="eff">生效DPS</button>
+              <button type="button" class="rd-btn ${dpsUi.metric === "avg" ? "on" : ""}" data-rd-metric="avg">全場</button>
+              <button type="button" class="rd-btn ${dpsUi.metric === "recent" ? "on" : ""}" data-rd-metric="recent">近5秒</button>
+              <button type="button" class="rd-btn ${dpsUi.metric === "total" ? "on" : ""}" data-rd-metric="total">總傷</button>
+            </div>
+          </div>
+          <div class="rd-kpis">
+            <div class="rd-kpi"><span>${dpsUi.scope === "boss" ? "對王總 DPS" : "全場總 DPS"}</span><b>${fmtNum(snap.grandAvgDps)}/s</b></div>
+            <div class="rd-kpi"><span>近 5 秒爆發</span><b style="color:#38bdf8">${fmtNum(snap.grandRecentDps)}/s</b></div>
+            <div class="rd-kpi"><span>${snap.isWorldBoss ? `討伐點 (${fmtDur(snap.time)})` : `時長 / 總傷`}</span><b>${snap.isWorldBoss ? fmtNum(snap.wbPoints) : `${fmtDur(snap.time)} · ${fmtNum(snap.grandTotal)}`}</b></div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:5px">
+            ${sorted.length ? sorted.map((r) => {
+              const isExp = dpsUi.expandedSkill === r.id;
+              const mainVal = dpsUi.metric === "total" ? fmtNum(r.total) : fmtNum(r[sortKey]) + "/s";
+              return `<div class="rd-sk" data-rd-sk="${esc(r.id)}">
+                <div class="rd-row">
+                  <span style="font-weight:700;color:#f8fafc">${esc(r.name)} <span class="rd-muted">${r.pct.toFixed(1)}%</span></span>
+                  <span><b style="color:#7dd3fc">${mainVal}</b> <span class="rd-muted">(${metricLabel})</span></span>
+                </div>
+                <div class="rd-bar-bg"><div class="rd-bar-fill" style="width:${Math.min(100, Math.max(1, r.pct)).toFixed(1)}%"></div></div>
+                <div class="rd-row" style="font-size:10px;color:#94a3b8">
+                  <span>總傷 ${fmtNum(r.total)} · 生效 ${fmtNum(r.effDps)}/s · 近5秒 ${fmtNum(r.recentDps)}/s</span>
+                  <span>最高 ${fmtNum(r.maxHit)}</span>
+                </div>
+                ${r.tags.length ? `<div class="rd-tags">${r.tags.map((t) => `<span class="rd-tag ${t.cls}">${esc(t.text)}</span>`).join("")}</div>` : ""}
+                ${isExp ? `<div class="rd-sub">
+                  <div><b>傷害構成：</b>${r.parts.map((p) => `${esc(p.part)} ${fmtNum(p.dmg)} (${r.total > 0 ? Math.round((p.dmg / r.total) * 100) : 0}%)`).join(" · ") || "無明細"}</div>
+                  <div><b>生效時長：</b>${fmtDur(r.activeSec)}（全場 ${fmtDur(snap.time)}）</div>
+                  ${r.details.length ? `<div><b>裝備／寶石／天賦來源：</b><br>${r.details.map((d) => "• " + esc(d)).join("<br>")}</div>` : ""}
+                </div>` : ""}
+              </div>`;
+            }).join("") : `<div class="rd-muted">目前尚無${dpsUi.scope === "boss" ? "對王" : ""}傷害紀錄（打中敵人後自動顯示）。</div>`}
+          </div>
+          ${snap.chests.length ? `<div class="rd-muted">本場寶箱：${esc(snap.chests.join(" · "))}</div>` : ""}
+        `;
+      }
+    } else {
+      const reports = loadDpsReports();
+      const rA = reports.find((x) => x.id === dpsUi.compareA) || null;
+      const rB = reports.find((x) => x.id === dpsUi.compareB) || null;
+      const clearArmed = Date.now() < dpsUi.clearArmedUntil;
+      bodyHtml = `
+        <div class="rd-row">
+          <span class="rd-muted">每場結算自動保存（最多 20 場），選「設為 A」與「設為 B」可並排對比配招效益。</span>
+          ${reports.length ? `<button type="button" class="rd-btn ${clearArmed ? "warn" : ""}" data-rd-act="clear-all">${clearArmed ? "再按一次確認清空" : "清空戰報"}</button>` : ""}
+        </div>
+        ${rA && rB ? renderDpsCompareBox(rA, rB) : (rA || rB ? `<div class="rd-muted">已選擇 ${rA ? "場 A" : "場 B"}，再點另一筆戰報的「設為 ${rA ? "B" : "A"}」即可並排對比。</div>` : "")}
+        <div style="display:flex;flex-direction:column;gap:5px">
+          ${reports.length ? reports.map((r) => {
+            const isExp = dpsUi.expandedReportId === r.id;
+            const isA = dpsUi.compareA === r.id;
+            const isB = dpsUi.compareB === r.id;
+            return `<div class="rd-sk" style="cursor:default">
+              <div class="rd-row">
+                <span><b>${esc(r.stageName)}</b> <span class="rd-muted">${esc(r.at)} · ${esc(r.charName)} (${esc(r.job)}) · ${fmtDur(r.duration)}</span></span>
+                <div class="rd-row" style="gap:3px">
+                  <button type="button" class="rd-btn ${isA ? "on" : ""}" data-rd-cmp-a="${esc(r.id)}">${isA ? "已選 A" : "設為 A"}</button>
+                  <button type="button" class="rd-btn ${isB ? "on" : ""}" data-rd-cmp-b="${esc(r.id)}">${isB ? "已選 B" : "設為 B"}</button>
+                  <button type="button" class="rd-btn" data-rd-rep-exp="${esc(r.id)}">${isExp ? "收合" : "明細"}</button>
+                </div>
+              </div>
+              <div class="rd-row" style="font-size:11px">
+                <span>全場 DPS <b>${fmtNum(r.avgDps)}/s</b> · 對王 DPS <b style="color:#38bdf8">${fmtNum(r.bossDps)}/s</b></span>
+                <span>${r.isWorldBoss ? `討伐點 <b style="color:#fde68a">${fmtNum(r.wbPoints)}</b>` : `總傷 ${fmtNum(r.totalDmg)}`}</span>
+              </div>
+              ${isExp ? `<div class="rd-sub">
+                ${r.skills.map((s) => `<div style="display:flex;flex-direction:column;gap:2px;padding:3px 0;border-bottom:1px solid rgba(148,163,184,.1)">
+                  <div class="rd-row"><span><b>${esc(s.name)}</b> (${s.pct}%)</span><span>生效 <b>${fmtNum(s.effDps)}/s</b> · 對王 <b>${fmtNum(s.bossEffDps)}/s</b> · 最高 ${fmtNum(s.maxHit)}</span></div>
+                  ${s.tags && s.tags.length ? `<div class="rd-muted">${esc(s.tags.join(" · "))}</div>` : ""}
+                </div>`).join("")}
+                ${r.chests && r.chests.length ? `<div class="rd-muted" style="margin-top:3px">寶箱：${esc(r.chests.join(" · "))}</div>` : ""}
+              </div>` : ""}
+            </div>`;
+          }).join("") : `<div class="rd-muted" style="padding:8px 2px">尚無歷史戰報。完成任一場副本或世界王結算後會自動記錄在這裡。</div>`}
+        </div>
+      `;
+    }
+
+    const prevBody = el.querySelector(".rd-body");
+    const savedScroll = prevBody ? prevBody.scrollTop : 0;
+    el.innerHTML = `${headHtml}<div class="rd-body">${bodyHtml}</div>`;
+    const nextBody = el.querySelector(".rd-body");
+    if (nextBody) nextBody.scrollTop = savedScroll;
+    bindDpsHudEvents();
+  }
+
+  function bindDpsHudEvents() {
+    const el = dpsUi.el;
+    if (!el) return;
+    const head = el.querySelector("#rd-drag-head");
+    head?.addEventListener("mousedown", (e) => {
+      if (e.button !== 0 || e.target.closest("button")) return;
+      e.preventDefault();
+      const r = el.getBoundingClientRect();
+      dpsUi.drag = { sx: e.clientX, sy: e.clientY, sl: r.left, st: r.top };
+    });
+    head?.addEventListener("touchstart", (e) => {
+      if (e.target.closest("button") || !e.touches || !e.touches[0]) return;
+      const t = e.touches[0];
+      const r = el.getBoundingClientRect();
+      dpsUi.drag = { sx: t.clientX, sy: t.clientY, sl: r.left, st: r.top };
+    }, { passive: true });
+
+    el.querySelectorAll("[data-rd-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        dpsUi.view = btn.dataset.rdView;
+        dpsUi.minimized = false;
+        renderDpsHud();
+      });
+    });
+    el.querySelectorAll("[data-rd-scope]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        dpsUi.scope = btn.dataset.rdScope;
+        renderDpsHud();
+      });
+    });
+    el.querySelectorAll("[data-rd-metric]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        dpsUi.metric = btn.dataset.rdMetric;
+        renderDpsHud();
+      });
+    });
+    el.querySelectorAll("[data-rd-sk]").forEach((card) => {
+      card.addEventListener("click", () => {
+        const sid = card.dataset.rdSk;
+        dpsUi.expandedSkill = dpsUi.expandedSkill === sid ? "" : sid;
+        renderDpsHud();
+      });
+    });
+    el.querySelectorAll("[data-rd-rep-exp]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.rdRepExp;
+        dpsUi.expandedReportId = dpsUi.expandedReportId === id ? "" : id;
+        renderDpsHud();
+      });
+    });
+    el.querySelectorAll("[data-rd-cmp-a]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.rdCmpA;
+        dpsUi.compareA = dpsUi.compareA === id ? "" : id;
+        renderDpsHud();
+      });
+    });
+    el.querySelectorAll("[data-rd-cmp-b]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.rdCmpB;
+        dpsUi.compareB = dpsUi.compareB === id ? "" : id;
+        renderDpsHud();
+      });
+    });
+    el.querySelectorAll("[data-rd-act]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const act = btn.dataset.rdAct;
+        if (act === "close") {
+          toggleDpsHud(false);
+        } else if (act === "min") {
+          dpsUi.minimized = !dpsUi.minimized;
+          renderDpsHud();
+        } else if (act === "clear-cmp") {
+          dpsUi.compareA = "";
+          dpsUi.compareB = "";
+          renderDpsHud();
+        } else if (act === "clear-all") {
+          if (Date.now() < dpsUi.clearArmedUntil) {
+            saveDpsReports([]);
+            dpsUi.compareA = "";
+            dpsUi.compareB = "";
+            dpsUi.clearArmedUntil = 0;
+          } else {
+            dpsUi.clearArmedUntil = Date.now() + 4000;
+          }
+          renderDpsHud();
+        }
+      });
+    });
+  }
+
+  function startDpsHudTimer() {
+    if (dpsUi.timer) clearInterval(dpsUi.timer);
+    dpsUi.timer = window.setInterval(() => {
+      if (!dpsUi.visible || dpsUi.view !== "live" || dpsUi.drag) return;
+      renderDpsHud();
+    }, 500);
+  }
+
+  function stopDpsHudTimer() {
+    if (dpsUi.timer) {
+      clearInterval(dpsUi.timer);
+      dpsUi.timer = 0;
+    }
+  }
+
+  function toggleDpsHud(force) {
+    if (!document.body) return;
+    const next = typeof force === "boolean" ? force : !dpsUi.visible;
+    dpsUi.visible = next;
+    const el = ensureDpsHud();
+    if (!el) return;
+    if (next) {
+      el.hidden = false;
+      renderDpsHud();
+      startDpsHudTimer();
+    } else {
+      el.hidden = true;
+      stopDpsHudTimer();
+    }
+  }
+
+  function openDpsHistoryView() {
+    dpsUi.view = "history";
+    dpsUi.minimized = false;
+    toggleDpsHud(true);
+    renderDpsHud();
+  }
+
+  if (typeof document !== "undefined") {
+    const initDps = () => {
+      if (cfg.showDpsHud) toggleDpsHud(true);
+    };
+    if (document.readyState === "loading") window.addEventListener("DOMContentLoaded", initDps);
+    else initDps();
+  }
+
   window.addEventListener("keydown", (e) => {
-    if (e.key === "F9" || e.code === "F9") {
+    if (e.key === "F8" || e.code === "F8") {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      toggleDpsHud();
+    } else if (e.key === "F9" || e.code === "F9") {
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
