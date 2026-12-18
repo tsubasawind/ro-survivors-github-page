@@ -1794,7 +1794,7 @@
       "#ro-local-mod .rm-pad-bar{display:none;align-items:center;gap:10px;flex-wrap:wrap;padding:6px 12px;border-top:1px solid rgba(148,163,184,.2);background:rgba(15,19,28,.92);border-radius:0 0 10px 10px;font-size:11px;color:#cbd5e1}",
       "#ro-local-mod .rm-pad-bar.show{display:flex}",
       "#ro-local-mod .rm-pad-k{display:inline-block;padding:1px 5px;border-radius:4px;background:rgba(96,165,250,.2);border:1px solid rgba(96,165,250,.45);color:#bfdbfe;font-weight:700;font-size:10px;margin-right:3px}",
-      "#rm-dps-hud{position:fixed;top:64px;left:16px;z-index:2147482998;width:min(365px,calc(100vw - 24px));max-height:calc(100vh - 88px);display:flex;flex-direction:column;background:rgba(15,20,30,.9);backdrop-filter:blur(8px);color:#e6eaf2;border:1px solid rgba(148,163,184,.28);border-radius:9px;box-shadow:0 10px 28px rgba(0,0,0,.5);font:12px/1.4 'Microsoft JhengHei','Noto Sans TC',system-ui,sans-serif;user-select:text}",
+      "#rm-dps-hud{position:fixed;top:64px;left:16px;z-index:2147482998;width:min(365px,calc(100vw - 24px));max-height:calc(100vh - 88px);display:flex;flex-direction:column;background:rgba(15,20,30,.93);color:#e6eaf2;border:1px solid rgba(148,163,184,.28);border-radius:9px;box-shadow:0 10px 28px rgba(0,0,0,.5);font:12px/1.4 'Microsoft JhengHei','Noto Sans TC',system-ui,sans-serif;user-select:text}",
       "#rm-dps-hud.wide{width:min(540px,calc(100vw - 24px))}",
       "#rm-dps-hud[hidden]{display:none}",
       "#rm-dps-hud *{box-sizing:border-box}",
@@ -4705,30 +4705,34 @@
   }
 
   function onDamageLog(g, src, part, dmg) {
-    if (!g || !(dmg > 0)) return;
-    ensureDpsTrackerGame(g);
-    const key = src || "otros";
-    const sec = Math.floor(Number(g.time) || 0);
-    pushBucket(dpsTracker.recent, key, sec, dmg);
+    try {
+      if (!g || !(dmg > 0)) return;
+      ensureDpsTrackerGame(g);
+      const key = src || "otros";
+      const sec = Math.floor(Number(g.time) || 0);
+      pushBucket(dpsTracker.recent, key, sec, dmg);
+    } catch {}
   }
 
   function onBossDamage(g, src, part, mainDmg, provDmg) {
-    if (!g) return;
-    ensureDpsTrackerGame(g);
-    const t = Number(g.time) || 0;
-    const sec = Math.floor(t);
-    const addOne = (k, pName, val) => {
-      if (!(val > 0)) return;
-      const key = k || "otros";
-      if (!dpsTracker.bossSince.has(key)) dpsTracker.bossSince.set(key, t);
-      dpsTracker.bossTotal.set(key, (dpsTracker.bossTotal.get(key) || 0) + val);
-      pushBucket(dpsTracker.bossRecent, key, sec, val);
-      let pm = dpsTracker.bossParts.get(key);
-      if (!pm) { pm = new Map(); dpsTracker.bossParts.set(key, pm); }
-      pm.set(pName, (pm.get(pName) || 0) + val);
-    };
-    addOne(src, part || "Golpe", mainDmg);
-    if (provDmg > 0) addOne("provoke", "Golpe", provDmg);
+    try {
+      if (!g) return;
+      ensureDpsTrackerGame(g);
+      const t = Number(g.time) || 0;
+      const sec = Math.floor(t);
+      const addOne = (k, pName, val) => {
+        if (!(val > 0)) return;
+        const key = k || "otros";
+        if (!dpsTracker.bossSince.has(key)) dpsTracker.bossSince.set(key, t);
+        dpsTracker.bossTotal.set(key, (dpsTracker.bossTotal.get(key) || 0) + val);
+        pushBucket(dpsTracker.bossRecent, key, sec, val);
+        let pm = dpsTracker.bossParts.get(key);
+        if (!pm) { pm = new Map(); dpsTracker.bossParts.set(key, pm); }
+        pm.set(pName, (pm.get(pName) || 0) + val);
+      };
+      addOne(src, part || "Golpe", mainDmg);
+      if (provDmg > 0) addOne("provoke", "Golpe", provDmg);
+    } catch {}
   }
 
   function fmtNum(n) {
@@ -5330,8 +5334,8 @@
     if (dpsUi.timer) clearInterval(dpsUi.timer);
     dpsUi.timer = window.setInterval(() => {
       if (!dpsUi.visible || dpsUi.view !== "live" || dpsUi.drag) return;
-      renderDpsHud();
-    }, 500);
+      try { renderDpsHud(); } catch {}
+    }, 600);
   }
 
   function stopDpsHudTimer() {

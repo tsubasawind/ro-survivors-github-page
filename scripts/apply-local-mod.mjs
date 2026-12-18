@@ -417,14 +417,14 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
-  // 23. 即時傷害監控：對 Boss／世界王專屬傷害掛鉤
+  // 23. 即時傷害監控：對 Boss／世界王專屬傷害掛鉤（置於 if(!h){...} 內以安全讀取區域變數 C）
   results.push(
     applyReplace(
       out,
       "即時傷害監控：對王專屬傷害掛鉤",
       /this\.logDamage\(([a-zA-Z_$][\w$]*)\.src,\1\.part\?\?"Golpe",([a-zA-Z_$][\w$]*)-([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)\.hp,\2\),\3&&this\.logDamage\("provoke","Golpe",\3,\4\.hp\)\}\4\.def\.boss==="mvp"&&!\4\.trap&&\(this\.mvpDealt\+=\2\)/,
       (_, s, y, C, e) =>
-        `this.logDamage(${s}.src,${s}.part??"Golpe",${y}-${C},${e}.hp,${y}),${C}&&this.logDamage("provoke","Golpe",${C},${e}.hp)}${e}.def.boss&&!${e}.trap&&globalThis.__RO_MOD?.onBossDamage?.(this,${s}.src,${s}.part??"Golpe",${y}-${C},${C},${e}.def.boss),${e}.def.boss==="mvp"&&!${e}.trap&&(this.mvpDealt+=${y})`
+        `this.logDamage(${s}.src,${s}.part??"Golpe",${y}-${C},${e}.hp,${y}),${C}&&this.logDamage("provoke","Golpe",${C},${e}.hp),${e}.def.boss&&!${e}.trap&&globalThis.__RO_MOD?.onBossDamage?.(this,${s}.src,${s}.part??"Golpe",${y}-${C},${C},${e}.def.boss)}${e}.def.boss==="mvp"&&!${e}.trap&&(this.mvpDealt+=${y})`
     )
   );
   out = results.at(-1).code;
