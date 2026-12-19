@@ -20,11 +20,15 @@
     { id: 7620, name: "濃縮神之金屬 (Enriched Oridecon)" },
     { id: 7619, name: "濃縮鋁 (Enriched Elunium)" },
     { id: 7555, name: "節慶線香 (Incense)" },
+    { id: 7219, name: "許願襪 (Wish Stocking · 聖誕必出卡崙)" },
   ];
   const SEASON_BALLS_META = [
     { id: 25761, name: "節慶扭蛋 (Festival Ball)" },
     { id: 25764, name: "白素貞扭蛋 (White Lady Ball)" },
     { id: 25759, name: "蛇王扭蛋 (Evil Snake Lord Ball)" },
+    { id: 12355, name: "聖誕節禮物 (Christmas Gift · 小王卡/造型)" },
+    { id: 22685, name: "冰暴騎士的禮物 (Stormy Knight's Gift)" },
+    { id: 7036, name: "卡崙之牙 (Garm's Fang · 卡崙卡/造型)" },
   ];
   const EQUIP_SLOTS = [
     { id: "weapon", label: "武器", gear: "weapon" },
@@ -2617,10 +2621,10 @@
       </div>
       <div class="rm-group">
         <div class="rm-row">
-          <span class="rm-sec">精煉與強化材料</span>
+          <span class="rm-sec">精煉與強化材料／活動召喚物</span>
           <button type="button" class="rm-btn xs sub" id="rm-mat-999">精煉礦石全設 999</button>
         </div>
-        <div class="rm-list" style="max-height:150px">
+        <div class="rm-list" style="max-height:175px">
           ${MATERIALS_META.map((m) => `<div class="rm-item">
             <span>${esc(m.name)} <span class="rm-muted">#${m.id}</span></span>
             <input type="number" data-mat-id="${m.id}" min="0" max="99999" value="${mats[m.id] ?? 0}" style="width:82px">
@@ -2629,10 +2633,10 @@
       </div>
       <div class="rm-group">
         <div class="rm-row">
-          <span class="rm-sec">季節扭蛋（3 種）</span>
-          <button type="button" class="rm-btn xs sub" id="rm-ball-99">3 種扭蛋全設 99</button>
+          <span class="rm-sec">季節／聖誕扭蛋（${SEASON_BALLS_META.length} 種）</span>
+          <button type="button" class="rm-btn xs sub" id="rm-ball-99">全部扭蛋設 99</button>
         </div>
-        <div class="rm-list" style="max-height:120px">
+        <div class="rm-list" style="max-height:175px">
           ${SEASON_BALLS_META.map((b) => `<div class="rm-item">
             <span>${esc(b.name)} <span class="rm-muted">#${b.id}</span></span>
             <input type="number" data-ball-id="${b.id}" min="0" max="99999" value="${mats[b.id] ?? 0}" style="width:82px">
@@ -3460,7 +3464,8 @@
     });
     panelEl.querySelector("#rm-mat-999")?.addEventListener("click", () => {
       panelEl.querySelectorAll("[data-mat-id]").forEach((i) => {
-        if (Number(i.dataset.matId) !== 7555) i.value = "999";
+        const mid = Number(i.dataset.matId);
+        if (mid !== 7555 && mid !== 7219) i.value = "999";
       });
     });
     panelEl.querySelector("#rm-ball-99")?.addEventListener("click", () => {
