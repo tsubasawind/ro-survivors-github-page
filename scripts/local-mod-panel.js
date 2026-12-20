@@ -1626,6 +1626,323 @@
 
   globalThis.__RO_MOD = api;
 
+  // ---------- 2.4.0 官方雲端資產上限健檢（對齊 server/game-security.sql） ----------
+  const CLOUD_RARE_ITEMS = new Set([1124, 1131, 1133, 1138, 1222, 1261, 1262, 1265, 1304, 1370, 1413, 1466, 1528, 1530, 1557, 1558, 1613, 1722, 1734, 1812, 1813, 1913, 1964, 2107, 2108, 2115, 2254, 2255, 2256, 2282, 2311, 2353, 2357, 2367, 2410, 2418, 2419, 2507, 2515, 2614, 2629, 2630, 2678, 2679, 5013, 5038, 13001, 13156, 13160, 13303, 13435]);
+  const CLOUD_RARE_CARDS = new Set([4109, 4113, 4122, 4127, 4142, 4146, 4166, 4185, 4196, 4204, 4206, 4229, 4235, 4243, 4244, 4251, 4293, 4297, 4299, 4313, 4318, 4323, 4324, 4415, 4417, 4625, 4626, 95101, 95102]);
+  const CLOUD_LIMITS = {
+    rare: 2000,
+    kafra: 10000000,
+    dust: 1000000,
+    stockTotal: 200000,
+    gearCount: 5000,
+    stashEntries: 1500,
+    singleMax: 100000,
+    charCount: 15,
+  };
+
+  function fmtNum(n) {
+    return (Number(n) || 0).toLocaleString("en-US");
+  }
+
+  function getAuditCardName(cid) {
+    try {
+      const fn = globalThis.__RO_MOD_BRIDGE?.cardName;
+      if (typeof fn === "function") {
+        const name = fn(cid);
+        if (name) return String(name);
+      }
+    } catch {}
+    return `卡片 #${cid}`;
+  }
+
+  function computeCloudAssetAudit() {
+    const chars = readJson(CHARS_KEY, []);
+    const acc = readJson(ACCOUNT_KEY, { kafra: 0, dust: 0, materials: {}, cards: {}, jewels: {}, inventory: [], unlocks: [] });
+    const charList = Array.isArray(chars) ? chars : [];
+    const stashes = [acc && typeof acc === "object" ? acc : {}];
+    for (const ch of charList) {
+      if (ch && typeof ch === "object" && ("inventory" in ch || "kafra" in ch || "dust" in ch || "cards" in ch || "materials" in ch || "jewels" in ch)) {
+        stashes.push(ch);
+      }
+    }
+
+    let kafra = 0;
+    let dust = 0;
+    let stashEntries = 0;
+    let maxSingleAmount = 0;
+    let maxSingleLabel = "";
+    const stockMap = new Map();
+    const rareCardMap = new Map();
+    const allGear = [];
+
+    for (const st of stashes) {
+      kafra += Math.max(0, Math.floor(Number(st.kafra) || 0));
+      dust += Math.max(0, Math.floor(Number(st.dust) || 0));
+      if (Array.isArray(st.inventory)) {
+        for (const g of st.inventory) allGear.push(g);
+      }
+      for (const kind of ["cards", "jewels", "materials"]) {
+        const obj = st[kind];
+        if (!obj || typeof obj !== "object") continue;
+        for (const [k, rawVal] of Object.entries(obj)) {
+          stashEntries += 1;
+          const amt = Math.max(0, Math.floor(Number(rawVal) || 0));
+          if (amt > maxSingleAmount) {
+            maxSingleAmount = amt;
+            if (kind === "cards") maxSingleLabel = getAuditCardName(Number(k)) + ` (#${k})`;
+            else if (kind === "materials") {
+              const m = MATERIALS_META.find((x) => String(x.id) === k) || SEASON_BALLS_META.find((x) => String(x.id) === k);
+              maxSingleLabel = m ? m.name : `材料 #${k}`;
+            } else maxSingleLabel = `寶石 ${k}`;
+          }
+          const sk = `${kind}.${k}`;
+          stockMap.set(sk, (stockMap.get(sk) || 0) + amt);
+          if (kind === "cards") {
+            const cid = Number(k);
+            if (CLOUD_RARE_CARDS.has(cid) && amt > 0) {
+              rareCardMap.set(cid, (rareCardMap.get(cid) || 0) + amt);
+            }
+          }
+        }
+      }
+    }
+
+    let rareGearCount = 0;
+    let legendGearCount = 0;
+    const seenUids = new Set();
+    const issues = [];
+
+    for (const g of allGear) {
+      if (!g || typeof g !== "object") {
+        issues.push("存在無效裝備物件");
+        continue;
+      }
+      const uid = typeof g.uid === "string" ? g.uid : "";
+      if (!uid || uid.length > 96) issues.push(`裝備 ${getGearName(g)} 缺少有效 UID`);
+      else if (seenUids.has(uid)) issues.push(`裝備 UID 重複（${getGearName(g)}）`);
+      else seenUids.add(uid);
+
+      const q = Math.floor(Number(g.quality) || 0);
+      const ref = Math.floor(Number(g.refine) || 0);
+      const itemId = Number(g.itemId);
+      if (q >= 4) legendGearCount += 1;
+      if (q >= 4 || CLOUD_RARE_ITEMS.has(itemId)) rareGearCount += 1;
+
+      if (q > 5 || q < 0) issues.push(`${getGearName(g)} 品質異常 (${q})`);
+      if (ref > 10 || ref < 0) issues.push(`${getGearName(g)} 精煉超過 +10 (+${ref})`);
+      if (Array.isArray(g.cards)) {
+        if (g.cards.length > 4) issues.push(`${getGearName(g)} 卡片洞數 > 4`);
+        for (const c of g.cards) {
+          if (c !== null && c !== undefined) {
+            const cid = Number(c);
+            const sk = `cards.${cid}`;
+            stockMap.set(sk, (stockMap.get(sk) || 0) + 1);
+            if (CLOUD_RARE_CARDS.has(cid)) {
+              rareCardMap.set(cid, (rareCardMap.get(cid) || 0) + 1);
+            }
+          }
+        }
+      }
+      if (Array.isArray(g.jewels) && g.jewels.length > 4) issues.push(`${getGearName(g)} 寶石洞數 > 4`);
+      if (Array.isArray(g.affixes)) {
+        if (g.affixes.length > 8) issues.push(`${getGearName(g)} 詞條數量 > 8`);
+        for (const af of g.affixes) {
+          const v = Number(af && af.value);
+          if (!Number.isFinite(v) || Math.abs(v) > 1000) {
+            issues.push(`${getGearName(g)} 詞條數值異常 (${af?.stat}=${af?.value})`);
+            break;
+          }
+        }
+      }
+    }
+
+    for (const ch of charList) {
+      if (!ch || typeof ch !== "object") continue;
+      const lv = Number(ch.level) || 1;
+      const jlv = Number(ch.jobLevel) || 1;
+      if (lv > 99 || lv < 1) issues.push(`角色「${ch.name || ch.id}」Base Lv 異常 (${lv})`);
+      if (jlv > 100 || jlv < 1) issues.push(`角色「${ch.name || ch.id}」Job Lv 異常 (${jlv})`);
+    }
+
+    let rareCardCount = 0;
+    for (const qty of rareCardMap.values()) rareCardCount += qty;
+    const rareTotal = rareGearCount + rareCardCount;
+
+    let stockTotal = 0;
+    for (const qty of stockMap.values()) stockTotal += qty;
+
+    const topRareCards = [...rareCardMap.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([cid, qty]) => ({ id: cid, name: getAuditCardName(cid), qty }));
+
+    const classify = (cur, max) => (cur > max ? "over" : cur >= max * 0.8 ? "warn" : "ok");
+    const rows = [
+      {
+        key: "rare",
+        label: "稀有資產總數",
+        cur: rareTotal,
+        max: CLOUD_LIMITS.rare,
+        status: classify(rareTotal, CLOUD_LIMITS.rare),
+        detail: `傳說/稀有裝備 ${fmtNum(rareGearCount)} 件（其中傳說/聖物 ${fmtNum(legendGearCount)}）＋ 29 種稀有/MVP/聖誕卡 ${fmtNum(rareCardCount)} 張（含已鑲嵌）`,
+      },
+      {
+        key: "gearCount",
+        label: "裝備總件數",
+        cur: allGear.length,
+        max: CLOUD_LIMITS.gearCount,
+        status: classify(allGear.length, CLOUD_LIMITS.gearCount),
+        detail: "含身上與倉庫全部裝備",
+      },
+      {
+        key: "stockTotal",
+        label: "物品庫存總數",
+        cur: stockTotal,
+        max: CLOUD_LIMITS.stockTotal,
+        status: classify(stockTotal, CLOUD_LIMITS.stockTotal),
+        detail: "全部卡片（含已鑲嵌）＋ 寶石 ＋ 材料／扭蛋總和",
+      },
+      {
+        key: "kafra",
+        label: "卡普拉點數",
+        cur: kafra,
+        max: CLOUD_LIMITS.kafra,
+        status: classify(kafra, CLOUD_LIMITS.kafra),
+        detail: "完整存檔上傳警戒上限 10,000,000",
+      },
+      {
+        key: "dust",
+        label: "寶石粉塵",
+        cur: dust,
+        max: CLOUD_LIMITS.dust,
+        status: classify(dust, CLOUD_LIMITS.dust),
+        detail: "完整存檔上傳警戒上限 1,000,000",
+      },
+      {
+        key: "stashEntries",
+        label: "倉庫項目筆數",
+        cur: stashEntries,
+        max: CLOUD_LIMITS.stashEntries,
+        status: classify(stashEntries, CLOUD_LIMITS.stashEntries),
+        detail: "卡片／寶石／材料不重複種類總數",
+      },
+      {
+        key: "singleMax",
+        label: "單項資產最高量",
+        cur: maxSingleAmount,
+        max: CLOUD_LIMITS.singleMax,
+        status: classify(maxSingleAmount, CLOUD_LIMITS.singleMax),
+        detail: maxSingleLabel ? `目前最高：${maxSingleLabel}` : "無庫存項目",
+      },
+      {
+        key: "charCount",
+        label: "角色數量",
+        cur: charList.length,
+        max: CLOUD_LIMITS.charCount,
+        status: classify(charList.length, CLOUD_LIMITS.charCount),
+        detail: "帳號上限 15 名角色（Base ≤ 99、Job ≤ 100）",
+      },
+    ];
+
+    const overRows = rows.filter((r) => r.status === "over");
+    const warnRows = rows.filter((r) => r.status === "warn");
+    const overall = overRows.length || issues.length ? "over" : warnRows.length ? "warn" : "ok";
+
+    return {
+      rows,
+      overRows,
+      warnRows,
+      issues,
+      topRareCards,
+      overall,
+      rareTotal,
+      rareGearCount,
+      rareCardCount,
+      gearCount: allGear.length,
+      stockTotal,
+      kafra,
+      dust,
+    };
+  }
+
+  let auditReturnTab = "";
+
+  function renderAuditSummaryBar() {
+    const a = computeCloudAssetAudit();
+    const cls = a.overall === "over" ? "over" : a.overall === "warn" ? "warn" : "ok";
+    const head = a.overall === "over"
+      ? `<b>⚠ 超標警告</b>`
+      : a.overall === "warn"
+        ? `<b>接近上限</b>`
+        : `<b>雲端上限健檢</b>`;
+    const overText = a.overRows.length
+      ? ` · ${a.overRows.map((r) => `${r.label} ${fmtNum(r.cur)}/${fmtNum(r.max)}`).join("、")}`
+      : "";
+    const issueText = a.issues.length ? ` · 結構異常 ${a.issues.length} 件` : "";
+    const summaryText = a.overall === "over"
+      ? `${overText}${issueText}`
+      : `：稀有 <b>${fmtNum(a.rareTotal)}/${fmtNum(CLOUD_LIMITS.rare)}</b> · 裝備 ${fmtNum(a.gearCount)}/${fmtNum(CLOUD_LIMITS.gearCount)} · 庫存 ${fmtNum(a.stockTotal)}/${fmtNum(CLOUD_LIMITS.stockTotal)} · 卡普拉 ${fmtNum(a.kafra)}/${fmtNum(CLOUD_LIMITS.kafra)}`;
+    return `
+      <div class="rm-audit-bar ${cls}">
+        <span class="rm-audit-text">${head}${summaryText}</span>
+        <button type="button" class="rm-btn xs sub" id="rm-audit-open">查看明細</button>
+      </div>
+    `;
+  }
+
+  function renderAuditDetailSection() {
+    const a = computeCloudAssetAudit();
+    const slotLabel = isCloudSlotActive() ? "目前槽位：官方雲端帳號" : "目前槽位：本機訪客";
+    const overallBadge = a.overall === "over"
+      ? `<span class="rm-audit-pill over">有超標／異常項目</span>`
+      : a.overall === "warn"
+        ? `<span class="rm-audit-pill warn">有項目接近上限 (≥80%)</span>`
+        : `<span class="rm-audit-pill ok">全項安全</span>`;
+    const tabLabels = { char: "角色與塔點", gear: "身上裝備", spawn: "新增裝備", acc: "資源／寶石／卡" };
+    const backBtnHtml = auditReturnTab && tabLabels[auditReturnTab]
+      ? `<button type="button" class="rm-btn xs sub" id="rm-audit-back">← 返回${tabLabels[auditReturnTab]}</button>`
+      : "";
+
+    const rowsHtml = a.rows.map((r) => {
+      const pct = Math.min(100, Math.round((r.cur / Math.max(1, r.max)) * 100));
+      return `
+        <div class="rm-audit-row ${r.status}">
+          <div class="rm-audit-top">
+            <span class="rm-audit-lbl">${esc(r.label)}</span>
+            <span class="rm-audit-val">${fmtNum(r.cur)} / ${fmtNum(r.max)}</span>
+          </div>
+          <div class="rm-audit-track"><div class="rm-audit-fill ${r.status}" style="width:${pct}%"></div></div>
+          <div class="rm-muted">${esc(r.detail)}</div>
+        </div>
+      `;
+    }).join("");
+
+    const topRareHtml = a.topRareCards.length
+      ? `<div class="rm-muted">佔最多額度的稀有卡（含已鑲嵌）：${a.topRareCards.map((c) => `${esc(c.name)} ×${fmtNum(c.qty)}`).join("、")}</div>`
+      : "";
+
+    const issuesHtml = a.issues.length
+      ? `<div class="rm-warn-box">結構／範圍異常（${a.issues.length} 項）：${a.issues.slice(0, 5).map((s) => esc(s)).join("；")}${a.issues.length > 5 ? "…" : ""}</div>`
+      : `<div class="rm-muted">結構檢查：裝備品質／精煉／洞數／詞條／UID 與角色等級全部 0 異常。</div>`;
+
+    return `
+      <div class="rm-group">
+        <div class="rm-row">
+          <span class="rm-sec">雲端存檔資產上限健檢 ${overallBadge}</span>
+          <div style="display:flex;gap:6px;align-items:center">
+            ${backBtnHtml}
+            <button type="button" class="rm-btn xs sub" id="rm-audit-refresh">重新整理</button>
+          </div>
+        </div>
+        <div class="rm-muted">${slotLabel} · 對齊官方 2.4.0 校驗規則，即時讀取目前存檔計算（暫存修改後會同步更新）。</div>
+        <div class="rm-audit-grid">${rowsHtml}</div>
+        ${topRareHtml}
+        ${issuesHtml}
+        <div class="rm-muted">附註：一般同步另有單次暴增警戒（如單次同步稀有資產 +50、卡普拉 +150,000、總精煉 +40），建議小量分次調整或維持在上限內。</div>
+      </div>
+    `;
+  }
+
   // ---------- 存檔快照備份與匯出（100% 相容 save-transfer.js 與 2.4.0 官方帳號槽位，並附加面板設定） ----------
   function collectModSettings() {
     return {
@@ -1835,6 +2152,28 @@
       "#ro-local-mod .rm-farm-dot{width:6px;height:6px;border-radius:50%;background:#4ade80}",
       "#ro-local-mod .rm-slot-badge{display:inline-flex;align-items:center;font-size:10px;padding:1px 6px;border-radius:99px;background:rgba(148,163,184,.16);border:1px solid rgba(148,163,184,.32);color:#cbd5e1}",
       "#ro-local-mod .rm-slot-badge.cloud{background:rgba(59,130,246,.2);border-color:rgba(96,165,250,.55);color:#bfdbfe}",
+      "#ro-local-mod .rm-audit-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 9px;border-radius:7px;font-size:11px;border:1px solid rgba(148,163,184,.24);background:rgba(30,41,59,.55);color:#cbd5e1}",
+      "#ro-local-mod .rm-audit-bar.warn{border-color:rgba(245,158,11,.48);background:rgba(245,158,11,.12);color:#fde68a}",
+      "#ro-local-mod .rm-audit-bar.over{border-color:rgba(248,113,113,.65);background:rgba(153,27,27,.26);color:#fecaca}",
+      "#ro-local-mod .rm-audit-text{line-height:1.4;word-break:break-word}",
+      "#ro-local-mod .rm-audit-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}",
+      "@media (max-width:560px){#ro-local-mod .rm-audit-grid{grid-template-columns:1fr}}",
+      "#ro-local-mod .rm-audit-row{padding:6px 8px;border-radius:6px;background:rgba(15,23,42,.55);border:1px solid rgba(148,163,184,.16);display:flex;flex-direction:column;gap:4px}",
+      "#ro-local-mod .rm-audit-row.warn{border-color:rgba(245,158,11,.45)}",
+      "#ro-local-mod .rm-audit-row.over{border-color:rgba(248,113,113,.65);background:rgba(127,29,29,.2)}",
+      "#ro-local-mod .rm-audit-top{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11.5px}",
+      "#ro-local-mod .rm-audit-lbl{color:#e2e8f0;font-weight:600}",
+      "#ro-local-mod .rm-audit-val{font-family:ui-monospace,Consolas,monospace;font-weight:700;color:#e2e8f0}",
+      "#ro-local-mod .rm-audit-row.warn .rm-audit-val{color:#fde68a}",
+      "#ro-local-mod .rm-audit-row.over .rm-audit-val{color:#fca5a5}",
+      "#ro-local-mod .rm-audit-track{height:3px;border-radius:99px;background:rgba(148,163,184,.2);overflow:hidden}",
+      "#ro-local-mod .rm-audit-fill{height:100%;border-radius:99px;background:#38bdf8}",
+      "#ro-local-mod .rm-audit-fill.warn{background:#f59e0b}",
+      "#ro-local-mod .rm-audit-fill.over{background:#ef4444}",
+      "#ro-local-mod .rm-audit-pill{display:inline-block;margin-left:6px;padding:1px 6px;border-radius:99px;font-size:10px;font-weight:700}",
+      "#ro-local-mod .rm-audit-pill.ok{background:rgba(34,197,94,.18);color:#86efac}",
+      "#ro-local-mod .rm-audit-pill.warn{background:rgba(245,158,11,.2);color:#fde68a}",
+      "#ro-local-mod .rm-audit-pill.over{background:rgba(239,68,68,.24);color:#fca5a5}",
       "#ro-local-mod .rm-reload-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 12px;background:rgba(245,158,11,.16);border-bottom:1px solid rgba(245,158,11,.38);color:#fde68a;font-size:12px;flex-wrap:wrap}",
       "#rm-fab{position:fixed;top:64px;right:10px;z-index:2147482999;display:inline-flex;align-items:center;justify-content:center;gap:4px;min-width:44px;height:30px;padding:0 9px;border-radius:999px;background:rgba(19,23,33,.78);color:#e2e8f0;border:1px solid rgba(148,163,184,.42);box-shadow:0 4px 14px rgba(0,0,0,.4);font:700 11px/1 system-ui,sans-serif;opacity:.68;cursor:pointer;user-select:none;touch-action:none;-webkit-tap-highlight-color:transparent}",
       "#rm-fab:hover,#rm-fab.open{opacity:1;border-color:#60a5fa;color:#fff}",
@@ -2757,6 +3096,7 @@
     const hasBackup = !!localStorage.getItem(getBackupStorageKey());
     const autoCount = Object.keys(loadAutoStore()).length;
     return `
+      ${renderAuditDetailSection()}
       <div class="rm-group">
         <div class="rm-sec">完整存檔匯出／匯入（桌機 ↔ 筆電／手機／平板一鍵搬家）</div>
         <div class="rm-muted">匯出 JSON 包含遊戲完整存檔（角色、裝備、卡片、成就）以及本面板所有「選卡／掛機／金手指」設定，且仍 100% 相容原版遊戲匯入；從本面板匯入會一次全數還原。</div>
@@ -3135,6 +3475,10 @@
       ? `<span class="rm-slot-badge cloud" title="目前讀寫官方雲端帳號存檔，修改後將自動同步至雲端，請留意官方資產上限">雲端帳號</span>`
       : `<span class="rm-slot-badge" title="目前讀寫本機訪客存檔槽位">訪客槽位</span>`;
 
+    const auditBarHtml = (activeTab === "char" || activeTab === "gear" || activeTab === "spawn" || activeTab === "acc")
+      ? renderAuditSummaryBar()
+      : "";
+
     panelEl.innerHTML = `
       <div class="rm-head" id="rm-drag-head" title="按住標題列可拖曳移動">
         <div class="rm-title">RO 單機修改面板 ${slotBadgeHtml} <span class="rm-farm-badge" id="rm-farm-head-badge" style="display:${farmRuntime.running ? "inline-flex" : "none"}"><span class="rm-farm-dot"></span>掛機中</span> <span class="rm-kbd">按住拖曳 · F9 / Esc 關閉</span></div>
@@ -3146,6 +3490,7 @@
       ${reloadBarHtml}
       <div class="rm-body">
         ${statusMsg ? `<div class="rm-msg">${esc(statusMsg)}</div>` : ""}
+        ${auditBarHtml}
         ${bodyHtml}
       </div>
       <div class="rm-pad-bar${padState.active ? " show" : ""}" id="rm-pad-bar"></div>
@@ -3224,9 +3569,27 @@
     panelEl.querySelectorAll("[data-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
         activeTab = btn.dataset.tab;
+        if (activeTab !== "transfer") auditReturnTab = "";
         statusMsg = "";
         renderPanel({ resetScroll: true });
       });
+    });
+    panelEl.querySelector("#rm-audit-open")?.addEventListener("click", () => {
+      auditReturnTab = activeTab;
+      activeTab = "transfer";
+      statusMsg = "";
+      renderPanel({ resetScroll: true });
+    });
+    panelEl.querySelector("#rm-audit-back")?.addEventListener("click", () => {
+      const targetTab = auditReturnTab || "acc";
+      auditReturnTab = "";
+      activeTab = targetTab;
+      statusMsg = "";
+      renderPanel({ resetScroll: true });
+    });
+    panelEl.querySelector("#rm-audit-refresh")?.addEventListener("click", () => {
+      statusMsg = "已重新計算目前槽位的雲端資產上限健檢。";
+      renderPanel();
     });
 
     panelEl.querySelectorAll("[data-cfg-chk]").forEach((el) => {
