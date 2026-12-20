@@ -204,13 +204,55 @@
     return cfg;
   }
 
+  const PROGRESS_KEYS = new Set([CHARS_KEY, ACCOUNT_KEY, PETS_KEY, ACH_KEY, COS_KEY]);
+  const CHAR_KEY_RE = /^ro-survivors\.(?:run|stages-seen)\.v1\.[\w-]{1,40}$/;
+
+  function getSavePrefix() {
+    const fn = globalThis.__RO_MOD_BRIDGE?.saveKey;
+    if (typeof fn !== "function") return "";
+    try {
+      const mapped = fn(CHARS_KEY);
+      if (typeof mapped === "string" && mapped.endsWith(CHARS_KEY)) {
+        return mapped.slice(0, mapped.length - CHARS_KEY.length);
+      }
+    } catch {}
+    return "";
+  }
+
+  function isCloudSlotActive() {
+    const pref = getSavePrefix();
+    return !!pref && !pref.endsWith(":guest:");
+  }
+
+  function resolveStorageKey(key) {
+    if (PROGRESS_KEYS.has(key) || CHAR_KEY_RE.test(key)) {
+      const fn = globalThis.__RO_MOD_BRIDGE?.saveKey;
+      if (typeof fn === "function") {
+        try {
+          const mapped = fn(key);
+          if (typeof mapped === "string" && mapped) return mapped;
+        } catch {}
+      }
+    }
+    return key;
+  }
+
+  function getBackupStorageKey() {
+    const pref = getSavePrefix();
+    return pref ? BACKUP_KEY + ":" + pref : BACKUP_KEY;
+  }
+
   function readJson(key, fallback) {
     try {
-      const s = localStorage.getItem(key);
+      const s = localStorage.getItem(resolveStorageKey(key));
       return s ? JSON.parse(s) : fallback;
     } catch {
       return fallback;
     }
+  }
+
+  function writeSaveJson(key, value) {
+    localStorage.setItem(resolveStorageKey(key), JSON.stringify(value));
   }
 
   function statCostTo(val) {
@@ -1584,10 +1626,7 @@
 
   globalThis.__RO_MOD = api;
 
-  // ---------- 存檔快照備份與匯出（100% 相容 save-transfer.js，並附加面板設定） ----------
-  const PROGRESS_KEYS = new Set([CHARS_KEY, ACCOUNT_KEY, PETS_KEY, ACH_KEY, COS_KEY]);
-  const CHAR_KEY_RE = /^ro-survivors\.(?:run|stages-seen)\.v1\.[\w-]{1,40}$/;
-
+  // ---------- 存檔快照備份與匯出（100% 相容 save-transfer.js 與 2.4.0 官方帳號槽位，並附加面板設定） ----------
   function collectModSettings() {
     return {
       cfg: loadCfg(),
@@ -1625,13 +1664,16 @@
   }
 
   function collectSaveData() {
+    const pref = getSavePrefix();
     const data = {};
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
       if (!k) continue;
-      if (PROGRESS_KEYS.has(k) || CHAR_KEY_RE.test(k)) {
+      if (pref && !k.startsWith(pref)) continue;
+      const rawKey = pref ? k.slice(pref.length) : k;
+      if (PROGRESS_KEYS.has(rawKey) || CHAR_KEY_RE.test(rawKey)) {
         try {
-          data[k] = JSON.parse(localStorage.getItem(k));
+          data[rawKey] = JSON.parse(localStorage.getItem(k));
         } catch {}
       }
     }
@@ -1648,11 +1690,12 @@
   let batchSnapshotTaken = false;
   let pendingReloadCount = 0;
   let pendingReloadSummary = [];
+  let lastRenderedSavePrefix = null;
 
   function snapshotBeforeEdit() {
     if (batchSnapshotTaken) return;
     try {
-      localStorage.setItem(BACKUP_KEY, JSON.stringify(collectSaveData()));
+      localStorage.setItem(getBackupStorageKey(), JSON.stringify(collectSaveData()));
       batchSnapshotTaken = true;
     } catch {}
   }
@@ -1667,19 +1710,23 @@
   }
 
   function restoreLastSnapshot() {
-    const snap = readJson(BACKUP_KEY, null);
+    const snap = readJson(getBackupStorageKey(), null);
     if (!snap || !snap.data) return false;
+    const pref = getSavePrefix();
     const nextKeys = new Set(Object.keys(snap.data));
     const currentKeys = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k && (PROGRESS_KEYS.has(k) || CHAR_KEY_RE.test(k))) currentKeys.push(k);
+      if (!k) continue;
+      if (pref && !k.startsWith(pref)) continue;
+      const rawKey = pref ? k.slice(pref.length) : k;
+      if (PROGRESS_KEYS.has(rawKey) || CHAR_KEY_RE.test(rawKey)) currentKeys.push({ full: k, raw: rawKey });
     }
-    for (const k of currentKeys) {
-      if (!nextKeys.has(k)) localStorage.removeItem(k);
+    for (const item of currentKeys) {
+      if (!nextKeys.has(item.raw)) localStorage.removeItem(item.full);
     }
     for (const [k, v] of Object.entries(snap.data)) {
-      localStorage.setItem(k, JSON.stringify(v));
+      writeSaveJson(k, v);
     }
     return true;
   }
@@ -1786,6 +1833,8 @@
       "#ro-local-mod .rm-warn-box{padding:7px 10px;border-radius:6px;background:rgba(245,158,11,.14);border:1px solid rgba(245,158,11,.38);color:#fde68a;font-size:11px}",
       "#ro-local-mod .rm-farm-badge{display:inline-flex;align-items:center;gap:5px;font-size:11px;padding:1px 7px;border-radius:99px;background:rgba(34,197,94,.22);border:1px solid rgba(34,197,94,.5);color:#86efac}",
       "#ro-local-mod .rm-farm-dot{width:6px;height:6px;border-radius:50%;background:#4ade80}",
+      "#ro-local-mod .rm-slot-badge{display:inline-flex;align-items:center;font-size:10px;padding:1px 6px;border-radius:99px;background:rgba(148,163,184,.16);border:1px solid rgba(148,163,184,.32);color:#cbd5e1}",
+      "#ro-local-mod .rm-slot-badge.cloud{background:rgba(59,130,246,.2);border-color:rgba(96,165,250,.55);color:#bfdbfe}",
       "#ro-local-mod .rm-reload-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 12px;background:rgba(245,158,11,.16);border-bottom:1px solid rgba(245,158,11,.38);color:#fde68a;font-size:12px;flex-wrap:wrap}",
       "#rm-fab{position:fixed;top:64px;right:10px;z-index:2147482999;display:inline-flex;align-items:center;justify-content:center;gap:4px;min-width:44px;height:30px;padding:0 9px;border-radius:999px;background:rgba(19,23,33,.78);color:#e2e8f0;border:1px solid rgba(148,163,184,.42);box-shadow:0 4px 14px rgba(0,0,0,.4);font:700 11px/1 system-ui,sans-serif;opacity:.68;cursor:pointer;user-select:none;touch-action:none;-webkit-tap-highlight-color:transparent}",
       "#rm-fab:hover,#rm-fab.open{opacity:1;border-color:#60a5fa;color:#fff}",
@@ -2705,7 +2754,7 @@
   }
 
   function renderTransferTab() {
-    const hasBackup = !!localStorage.getItem(BACKUP_KEY);
+    const hasBackup = !!localStorage.getItem(getBackupStorageKey());
     const autoCount = Object.keys(loadAutoStore()).length;
     return `
       <div class="rm-group">
@@ -3031,6 +3080,19 @@
 
   function renderPanel(opts) {
     if (!panelEl) return;
+    const curPrefix = getSavePrefix();
+    if (lastRenderedSavePrefix !== null && lastRenderedSavePrefix !== curPrefix) {
+      batchSnapshotTaken = false;
+      pendingReloadCount = 0;
+      pendingReloadSummary = [];
+      gearDraftUid = "";
+      gearDraft = null;
+      pendingCardEdits.clear();
+      pendingJewelEdits.clear();
+      selectedCharId = "";
+    }
+    lastRenderedSavePrefix = curPrefix;
+    const cloudSlot = isCloudSlotActive();
     const resetScroll = !!(opts && opts.resetScroll);
     let savedBodyScroll = 0;
     const savedInnerScrolls = new Map();
@@ -3064,14 +3126,18 @@
 
     const reloadBarHtml = pendingReloadCount > 0
       ? `<div class="rm-reload-bar">
-          <span>已暫存 <b>${pendingReloadCount}</b> 項存檔變更${pendingReloadSummary.length ? `（${esc(pendingReloadSummary.join("、"))}）` : ""}，全部改完再按一次重整即可套用。</span>
+          <span>已暫存 <b>${pendingReloadCount}</b> 項存檔變更${pendingReloadSummary.length ? `（${esc(pendingReloadSummary.join("、"))}）` : ""}，全部改完再按一次重整即可套用${cloudSlot ? "（將同步至官方雲端，請留意官方資產上限）" : ""}。</span>
           <button type="button" class="rm-btn xs" id="rm-reload-now">立即重新整理套用</button>
         </div>`
       : "";
 
+    const slotBadgeHtml = cloudSlot
+      ? `<span class="rm-slot-badge cloud" title="目前讀寫官方雲端帳號存檔，修改後將自動同步至雲端，請留意官方資產上限">雲端帳號</span>`
+      : `<span class="rm-slot-badge" title="目前讀寫本機訪客存檔槽位">訪客槽位</span>`;
+
     panelEl.innerHTML = `
       <div class="rm-head" id="rm-drag-head" title="按住標題列可拖曳移動">
-        <div class="rm-title">RO 單機修改面板 <span class="rm-farm-badge" id="rm-farm-head-badge" style="display:${farmRuntime.running ? "inline-flex" : "none"}"><span class="rm-farm-dot"></span>掛機中</span> <span class="rm-kbd">按住拖曳 · F9 / Esc 關閉</span></div>
+        <div class="rm-title">RO 單機修改面板 ${slotBadgeHtml} <span class="rm-farm-badge" id="rm-farm-head-badge" style="display:${farmRuntime.running ? "inline-flex" : "none"}"><span class="rm-farm-dot"></span>掛機中</span> <span class="rm-kbd">按住拖曳 · F9 / Esc 關閉</span></div>
         <button type="button" class="rm-btn xs sub" id="rm-close">關閉</button>
       </div>
       <div class="rm-tabs">
@@ -3408,7 +3474,7 @@
       const ch = chars[idx];
       ch.mvpsDefeated = [...new Set([...(ch.mvpsDefeated || []), ...payload.mvps])];
       ch.stagesCleared = [...new Set([...(ch.stagesCleared || []), ...payload.stages])];
-      localStorage.setItem(CHARS_KEY, JSON.stringify(chars));
+      writeSaveJson(CHARS_KEY, chars);
       markPendingReload("關卡解鎖", "已暫存全關卡與 MVP 解鎖紀錄，可繼續編輯或按上方「立即重新整理套用」。");
     });
     panelEl.querySelector("#rm-save-char")?.addEventListener("click", () => {
@@ -3451,7 +3517,7 @@
           skills: Array.isArray(oldEnd.skills) ? [...oldEnd.skills] : [],
         };
       }
-      localStorage.setItem(CHARS_KEY, JSON.stringify(chars));
+      writeSaveJson(CHARS_KEY, chars);
       markPendingReload("角色與塔點", "已暫存角色與塔點修改，可繼續編輯其他項目，全部改完按上方「立即重新整理套用」。");
     });
 
@@ -3508,7 +3574,7 @@
         acc.cards[entry.id] = (acc.cards[entry.id] || 0) + 1;
       }
       pendingCardEdits.clear();
-      localStorage.setItem(ACCOUNT_KEY, JSON.stringify(acc));
+      writeSaveJson(ACCOUNT_KEY, acc);
       markPendingReload("全部卡片 +1", "已暫存：全部卡片各 +1 張，可繼續編輯其他項目，最後按上方「立即重新整理套用」。");
     });
     panelEl.querySelectorAll("[data-jewel-key]").forEach((inp) => {
@@ -3546,7 +3612,7 @@
         }
       }
       pendingJewelEdits.clear();
-      localStorage.setItem(ACCOUNT_KEY, JSON.stringify(acc));
+      writeSaveJson(ACCOUNT_KEY, acc);
       markPendingReload("頂級寶石 +10", "已暫存：全部頂級綠／橘／藍寶石各 +10 顆，可繼續編輯，最後按上方「立即重新整理套用」。");
     });
     panelEl.querySelector("#rm-save-acc")?.addEventListener("click", () => {
@@ -3587,7 +3653,7 @@
         else delete acc.cards[i.dataset.cardId];
       });
       pendingCardEdits.clear();
-      localStorage.setItem(ACCOUNT_KEY, JSON.stringify(acc));
+      writeSaveJson(ACCOUNT_KEY, acc);
       markPendingReload("資源／寶石／卡片", "已暫存帳號資源、寶石與卡片修改，可繼續編輯其他分頁，全部改完按上方「立即重新整理套用」。");
     });
 
@@ -3774,7 +3840,7 @@
       }
       delete target.unid;
       const savedName = getGearName(target);
-      localStorage.setItem(ACCOUNT_KEY, JSON.stringify(acc));
+      writeSaveJson(ACCOUNT_KEY, acc);
       gearDraftUid = "";
       gearDraft = null;
       markPendingReload("身上裝備", `已暫存裝備「${savedName}」修改，可繼續改其他部位或分頁，全部改完按上方「立即重新整理套用」。`);
@@ -3972,7 +4038,7 @@
         acc.inventory.push(itemObj);
       }
 
-      localStorage.setItem(ACCOUNT_KEY, JSON.stringify(acc));
+      writeSaveJson(ACCOUNT_KEY, acc);
       const itemName = getGearName({ itemId: chosenId });
       markPendingReload("新增裝備", `已將 ${spawnQty} 件「${spawnDraft.refine ? "+" + spawnDraft.refine + " " : ""}${itemName}」加入物品欄（目前背包共 ${acc.inventory.length} 件），全部改完再按上方「立即重新整理套用」。`);
     });
@@ -3995,14 +4061,18 @@
           return;
         }
         snapshotBeforeEdit();
+        const pref = getSavePrefix();
         const nextKeys = new Set(Object.keys(parsed.data));
         const cur = [];
         for (let i = 0; i < localStorage.length; i++) {
           const k = localStorage.key(i);
-          if (k && (PROGRESS_KEYS.has(k) || CHAR_KEY_RE.test(k))) cur.push(k);
+          if (!k) continue;
+          if (pref && !k.startsWith(pref)) continue;
+          const rawKey = pref ? k.slice(pref.length) : k;
+          if (PROGRESS_KEYS.has(rawKey) || CHAR_KEY_RE.test(rawKey)) cur.push({ full: k, raw: rawKey });
         }
-        for (const k of cur) if (!nextKeys.has(k)) localStorage.removeItem(k);
-        for (const [k, v] of Object.entries(parsed.data)) localStorage.setItem(k, JSON.stringify(v));
+        for (const item of cur) if (!nextKeys.has(item.raw)) localStorage.removeItem(item.full);
+        for (const [k, v] of Object.entries(parsed.data)) writeSaveJson(k, v);
         const hasMod = !!(parsed.modSettings && applyModSettings(parsed.modSettings));
         setStatus(hasMod ? "存檔與選卡／掛機設定已全部匯入，重新整理中…" : "存檔匯入成功，重新整理中…");
         setTimeout(() => location.reload(), 400);
