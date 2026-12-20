@@ -1866,6 +1866,305 @@
   }
 
   let auditReturnTab = "";
+  let rareCleanerOpen = false;
+  let rareCleanerSub = "gear";
+  let rareGearSlotFilter = "all";
+  let rareGearSearch = "";
+  let rareGearCleanableOnly = false;
+  const rareGearExpanded = new Set();
+  let rareCardSearch = "";
+  let rareCardOwnedOnly = true;
+  let rareCardCapVal = 15;
+
+  const RARE_SLOT_FILTERS = [
+    { id: "all", label: "全部" },
+    { id: "head_top", label: "頭上" },
+    { id: "head_mid", label: "頭中" },
+    { id: "head_low", label: "頭下" },
+    { id: "weapon", label: "武器" },
+    { id: "shield", label: "盾牌" },
+    { id: "armor", label: "盔甲" },
+    { id: "garment", label: "披肩" },
+    { id: "shoes", label: "鞋子" },
+    { id: "acc", label: "飾品" },
+  ];
+
+  function getEquippedUidMap(chars) {
+    const map = new Map();
+    if (!Array.isArray(chars)) return map;
+    const slotMap = Object.fromEntries(EQUIP_SLOTS.map((s) => [s.id, s.label]));
+    for (const ch of chars) {
+      if (!ch || typeof ch !== "object" || !ch.equipped || typeof ch.equipped !== "object") continue;
+      for (const [slotId, uid] of Object.entries(ch.equipped)) {
+        if (typeof uid === "string" && uid) {
+          map.set(uid, { charName: ch.name || ch.id, slotLabel: slotMap[slotId] || slotId });
+        }
+      }
+    }
+    return map;
+  }
+
+  function getGearSlotKey(itemId) {
+    try {
+      const def = globalThis.__RO_MOD_BRIDGE?.items?.[itemId];
+      if (def && typeof def.slot === "string" && SPAWN_SLOT_LABEL[def.slot]) return def.slot;
+    } catch {}
+    return "other";
+  }
+
+  function classifyRareGearProtection(item, eqMap) {
+    const reasons = [];
+    const worn = item && item.uid ? eqMap.get(item.uid) : null;
+    if (worn) reasons.push(`穿著中:${worn.charName}`);
+    const ref = Math.floor(Number(item && item.refine) || 0);
+    if (ref > 0) reasons.push(`+${ref}`);
+    const cardCnt = Array.isArray(item && item.cards) ? item.cards.filter((c) => c !== null && c !== undefined).length : 0;
+    if (cardCnt > 0) reasons.push(`已插${cardCnt}卡`);
+    const jewelCnt = Array.isArray(item && item.jewels) ? item.jewels.filter(Boolean).length : 0;
+    if (jewelCnt > 0) reasons.push(`已插${jewelCnt}寶石`);
+    return { worn: !!worn, cleanable: reasons.length === 0, reasons };
+  }
+
+  function buildRareCleanerData() {
+    const chars = readJson(CHARS_KEY, []);
+    const acc = readJson(ACCOUNT_KEY, { kafra: 0, dust: 0, materials: {}, cards: {}, jewels: {}, inventory: [], unlocks: [] });
+    const eqMap = getEquippedUidMap(chars);
+    const inv = Array.isArray(acc.inventory) ? acc.inventory : [];
+    const bagCards = acc.cards && typeof acc.cards === "object" ? acc.cards : {};
+
+    const socketedRare = new Map();
+    const groupsMap = new Map();
+    const slotCounts = { all: 0 };
+    for (const s of RARE_SLOT_FILTERS) slotCounts[s.id] = 0;
+
+    for (const g of inv) {
+      if (!g || typeof g !== "object") continue;
+      if (Array.isArray(g.cards)) {
+        for (const c of g.cards) {
+          if (c !== null && c !== undefined) {
+            const cid = Number(c);
+            if (CLOUD_RARE_CARDS.has(cid)) socketedRare.set(cid, (socketedRare.get(cid) || 0) + 1);
+          }
+        }
+      }
+      const q = Math.floor(Number(g.quality) || 0);
+      const itemId = Number(g.itemId);
+      const isById = CLOUD_RARE_ITEMS.has(itemId);
+      const isByQuality = q >= 4;
+      if (!isById && !isByQuality) continue;
+
+      const slotKey = getGearSlotKey(itemId);
+      slotCounts.all += 1;
+      if (slotKey in slotCounts) slotCounts[slotKey] += 1;
+
+      const prot = classifyRareGearProtection(g, eqMap);
+      let grp = groupsMap.get(itemId);
+      if (!grp) {
+        grp = {
+          itemId,
+          name: getGearName(g),
+          slotKey,
+          slotLabel: SPAWN_SLOT_LABEL[slotKey] || "其他",
+          isById,
+          hasHighQuality: false,
+          total: 0,
+          wornCount: 0,
+          protectedCount: 0,
+          cleanableCount: 0,
+          items: [],
+        };
+        groupsMap.set(itemId, grp);
+      }
+      if (isByQuality) grp.hasHighQuality = true;
+      grp.total += 1;
+      if (prot.worn) grp.wornCount += 1;
+      else if (prot.cleanable) grp.cleanableCount += 1;
+      else grp.protectedCount += 1;
+      grp.items.push({
+        uid: g.uid || "",
+        quality: q,
+        tier: Math.floor(Number(g.tier) || 1),
+        refine: Math.floor(Number(g.refine) || 0),
+        affixCount: Array.isArray(g.affixes) ? g.affixes.length : 0,
+        worn: prot.worn,
+        cleanable: prot.cleanable,
+        reasons: prot.reasons,
+      });
+    }
+
+    const gearGroups = [...groupsMap.values()].sort((a, b) => b.total - a.total || b.cleanableCount - a.cleanableCount || a.itemId - b.itemId);
+    for (const grp of gearGroups) {
+      grp.items.sort((a, b) => (b.worn ? 1 : 0) - (a.worn ? 1 : 0) || b.quality - a.quality || b.refine - a.refine);
+    }
+
+    const cardDefs = globalThis.__RO_MOD_BRIDGE?.cards || {};
+    const rareCards = [...CLOUD_RARE_CARDS].map((cid) => {
+      const bag = Math.max(0, Math.floor(Number(bagCards[cid]) || 0));
+      const sock = socketedRare.get(cid) || 0;
+      const compound = (cardDefs[cid] && cardDefs[cid].compound) || "";
+      return {
+        id: cid,
+        name: getAuditCardName(cid),
+        slotLabel: CARD_SLOT_LABEL[compound] || compound || "",
+        bag,
+        sock,
+        total: bag + sock,
+      };
+    }).sort((a, b) => b.total - a.total || b.bag - a.bag || a.id - b.id);
+
+    const totalCleanableGear = gearGroups.reduce((s, g) => s + g.cleanableCount, 0);
+    const totalRareGear = slotCounts.all;
+    const totalRareCardBag = rareCards.reduce((s, c) => s + c.bag, 0);
+    const totalRareCardSock = rareCards.reduce((s, c) => s + c.sock, 0);
+
+    return {
+      gearGroups,
+      slotCounts,
+      rareCards,
+      totalCleanableGear,
+      totalRareGear,
+      totalRareCardBag,
+      totalRareCardSock,
+      totalRareCards: totalRareCardBag + totalRareCardSock,
+    };
+  }
+
+  function renderRareCleanerPanel() {
+    const d = buildRareCleanerData();
+    const totalRare = d.totalRareGear + d.totalRareCards;
+    if (!rareCleanerOpen) {
+      return `
+        <div class="rm-row" style="padding-top:4px;border-top:1px dashed rgba(148,163,184,.2)">
+          <span class="rm-muted">快速辨識與刪減稀有資產（含頭上／頭中／頭下部位篩選與安全保護清理）</span>
+          <button type="button" class="rm-btn xs" id="rm-rare-toggle">展開稀有資產清理器（${fmtNum(totalRare)} / ${fmtNum(CLOUD_LIMITS.rare)}）</button>
+        </div>
+      `;
+    }
+
+    let subHtml = "";
+    if (rareCleanerSub === "gear") {
+      const q = rareGearSearch.trim().toLowerCase();
+      const filteredGroups = d.gearGroups.filter((grp) => {
+        if (rareGearSlotFilter !== "all" && grp.slotKey !== rareGearSlotFilter) return false;
+        if (rareGearCleanableOnly && grp.cleanableCount <= 0) return false;
+        if (!q) return true;
+        return grp.name.toLowerCase().includes(q) || String(grp.itemId).includes(q) || grp.slotLabel.includes(q);
+      });
+      const filteredCleanableTotal = filteredGroups.reduce((s, g) => s + g.cleanableCount, 0);
+      const filteredItemTotal = filteredGroups.reduce((s, g) => s + g.total, 0);
+
+      subHtml = `
+        <div class="rm-row" style="gap:4px;justify-content:flex-start">
+          ${RARE_SLOT_FILTERS.map((s) => {
+            const cnt = d.slotCounts[s.id] || 0;
+            const on = rareGearSlotFilter === s.id;
+            return `<button type="button" class="rm-btn xs ${on ? "" : "sub"}" data-rare-slot="${s.id}" style="${!on && cnt === 0 ? "opacity:.48" : ""}">${esc(s.label)} (${cnt})</button>`;
+          }).join("")}
+        </div>
+        <div class="rm-row">
+          <input type="text" id="rm-rare-gear-search" placeholder="搜尋稀有裝備名稱 / 部位 / ID..." value="${esc(rareGearSearch)}" style="flex:1;min-width:140px">
+          <label class="rm-chk" style="font-weight:400;font-size:11px"><input type="checkbox" id="rm-rare-cleanable-only" ${rareGearCleanableOnly ? "checked" : ""}>只看有可清裸裝</label>
+        </div>
+        <div class="rm-row" style="background:rgba(15,23,42,.5);padding:6px 8px;border-radius:6px">
+          <span class="rm-muted">自動保護：穿著中 ＋ 精煉 ≥ +1 ＋ 已插卡／已插寶石。目前篩選 ${filteredItemTotal} 件（安全可清裸裝 <b>${filteredCleanableTotal}</b> 件）</span>
+          <button type="button" class="rm-btn xs warn" id="rm-rare-clean-filtered" ${filteredCleanableTotal <= 0 ? "disabled" : ""}>安全清理此篩選裸裝 (${filteredCleanableTotal})</button>
+        </div>
+        <div class="rm-list" data-scroll-id="rare-gear-list" style="max-height:260px">
+          ${filteredGroups.map((grp) => {
+            const exp = rareGearExpanded.has(grp.itemId);
+            const reasonTag = grp.isById && grp.hasHighQuality
+              ? `<span class="rm-tag w">指定稀有+傳說</span>`
+              : grp.isById
+                ? `<span class="rm-tag p">指定稀有裝</span>`
+                : `<span class="rm-tag w">傳說/聖物</span>`;
+            const detailListHtml = exp ? `
+              <div class="rm-auto-sub">
+                ${grp.items.map((it) => {
+                  const qMeta = QUALITIES[it.quality] || QUALITIES[0];
+                  const tags = it.reasons.length
+                    ? it.reasons.map((r) => `<span class="rm-tag ${it.worn ? "inf" : ""}">${esc(r)}</span>`).join(" ")
+                    : `<span class="rm-tag">可清裸裝</span>`;
+                  return `<div class="rm-row" style="font-size:11px;padding:2px 0;border-bottom:1px solid rgba(148,163,184,.08)">
+                    <span><b style="color:${qMeta.color}">[${qMeta.name}]</b> T${it.tier}${it.refine ? ` +${it.refine}` : ""} · ${it.affixCount}詞綴 ${tags}</span>
+                    ${it.worn
+                      ? `<span class="rm-muted">穿著中鎖定</span>`
+                      : `<button type="button" class="rm-btn xs danger" data-rare-del-uid="${esc(it.uid)}">刪除此件</button>`}
+                  </div>`;
+                }).join("")}
+              </div>
+            ` : "";
+            return `
+              <div class="rm-auto-card ${exp ? "on" : ""}">
+                <div class="rm-row">
+                  <span style="font-size:12px">
+                    <span class="rm-tag">${esc(grp.slotLabel)}</span>
+                    <b>${esc(grp.name)}</b> ${reasonTag}
+                    <span class="rm-muted">共 ${grp.total} 件（穿 ${grp.wornCount} · 保護 ${grp.protectedCount} · 裸裝 <b>${grp.cleanableCount}</b>）</span>
+                  </span>
+                  <div class="rm-row" style="gap:4px">
+                    <button type="button" class="rm-btn xs sub" data-rare-exp="${grp.itemId}">${exp ? "收合" : "展開單件"}</button>
+                    ${grp.cleanableCount > 0 ? `<button type="button" class="rm-btn xs warn" data-rare-clean-item="${grp.itemId}">清裸裝 (${grp.cleanableCount})</button>` : ""}
+                  </div>
+                </div>
+                ${detailListHtml}
+              </div>
+            `;
+          }).join("") || `<div class="rm-muted">此篩選條件下沒有計入 2,000 上限的稀有裝備。</div>`}
+        </div>
+      `;
+    } else {
+      const q = rareCardSearch.trim().toLowerCase();
+      const filteredCards = d.rareCards.filter((c) => {
+        if (rareCardOwnedOnly && c.total <= 0) return false;
+        if (!q) return true;
+        return c.name.toLowerCase().includes(q) || String(c.id).includes(q) || c.slotLabel.includes(q);
+      });
+      const overCapCount = d.rareCards.reduce((s, c) => s + Math.max(0, c.bag - rareCardCapVal), 0);
+
+      subHtml = `
+        <div class="rm-row" style="background:rgba(15,23,42,.5);padding:6px 8px;border-radius:6px">
+          <label class="rm-row" style="gap:6px;font-size:11.5px">
+            全部背包稀有卡最多保留
+            <input type="number" id="rm-rare-card-cap" min="0" max="999" value="${rareCardCapVal}" style="width:62px">
+            張（不動已鑲嵌）
+          </label>
+          <button type="button" class="rm-btn xs warn" id="rm-rare-card-trim" ${overCapCount <= 0 ? "disabled" : ""}>一鍵壓縮（可省 ${fmtNum(overCapCount)} 張）</button>
+        </div>
+        <div class="rm-row">
+          <input type="text" id="rm-rare-card-search" placeholder="搜尋 29 種稀有／MVP／聖誕卡..." value="${esc(rareCardSearch)}" style="flex:1;min-width:140px">
+          <label class="rm-chk" style="font-weight:400;font-size:11px"><input type="checkbox" id="rm-rare-card-owned" ${rareCardOwnedOnly ? "checked" : ""}>只看已擁有</label>
+        </div>
+        <div class="rm-muted">目前 29 種稀有／MVP／聖誕卡合計 <b>${fmtNum(d.totalRareCards)}</b> 張（背包 ${fmtNum(d.totalRareCardBag)} ＋ 已鑲嵌 ${fmtNum(d.totalRareCardSock)}）。取消勾選「只看已擁有」可查全部 29 種清單。</div>
+        <div class="rm-list" data-scroll-id="rare-card-list" style="max-height:250px">
+          ${filteredCards.map((c) => `
+            <div class="rm-item">
+              <span>
+                <b>${esc(c.name)}</b> <span class="rm-tag w">稀有</span>
+                <span class="rm-muted">#${c.id}${c.slotLabel ? " · " + esc(c.slotLabel) : ""} · 背包 ${fmtNum(c.bag)}${c.sock ? ` + 鑲嵌 ${fmtNum(c.sock)}` : ""} = 共 ${fmtNum(c.total)}</span>
+              </span>
+              <div class="rm-row" style="gap:4px">
+                <input type="number" data-rare-card-inp="${c.id}" min="0" max="9999" value="${c.bag}" style="width:64px">
+                <button type="button" class="rm-btn xs sub" data-rare-card-set="${c.id}">套用</button>
+              </div>
+            </div>
+          `).join("") || `<div class="rm-muted">目前沒有符合條件的稀有卡。</div>`}
+        </div>
+      `;
+    }
+
+    return `
+      <div style="padding-top:6px;border-top:1px dashed rgba(148,163,184,.25);display:flex;flex-direction:column;gap:8px">
+        <div class="rm-row">
+          <div class="rm-row" style="gap:6px">
+            <button type="button" class="rm-btn xs ${rareCleanerSub === "gear" ? "" : "sub"}" data-rare-sub="gear">稀有裝備 (${fmtNum(d.totalRareGear)} 件 · 裸裝 ${d.totalCleanableGear})</button>
+            <button type="button" class="rm-btn xs ${rareCleanerSub === "card" ? "" : "sub"}" data-rare-sub="card">29 種稀有卡 (${fmtNum(d.totalRareCards)} 張)</button>
+          </div>
+          <button type="button" class="rm-btn xs sub" id="rm-rare-toggle">收合清理器</button>
+        </div>
+        ${subHtml}
+      </div>
+    `;
+  }
 
   function renderAuditSummaryBar() {
     const a = computeCloudAssetAudit();
@@ -1885,7 +2184,7 @@
     return `
       <div class="rm-audit-bar ${cls}">
         <span class="rm-audit-text">${head}${summaryText}</span>
-        <button type="button" class="rm-btn xs sub" id="rm-audit-open">查看明細</button>
+        <button type="button" class="rm-btn xs sub" id="rm-audit-open">明細 / 清理</button>
       </div>
     `;
   }
@@ -1939,6 +2238,7 @@
         ${topRareHtml}
         ${issuesHtml}
         <div class="rm-muted">附註：一般同步另有單次暴增警戒（如單次同步稀有資產 +50、卡普拉 +150,000、總精煉 +40），建議小量分次調整或維持在上限內。</div>
+        ${renderRareCleanerPanel()}
       </div>
     `;
   }
@@ -2079,6 +2379,7 @@
   let cardSearch = "";
   let cardSlotFilter = "weapon";
   let onlyOwnedCards = false;
+  let onlyRareCards = false;
   const pendingCardEdits = new Map();
   let jewelSearch = "";
   let jewelColorFilter = "all";
@@ -2976,6 +3277,7 @@
       if (cardSlotFilter !== "all" && slotKey !== cardSlotFilter) return false;
       const curCount = pendingCardEdits.has(c.id) ? pendingCardEdits.get(c.id) : c.count;
       if (onlyOwnedCards && !(curCount > 0)) return false;
+      if (onlyRareCards && !CLOUD_RARE_CARDS.has(c.id)) return false;
       if (!q) return true;
       const slotZh = CARD_SLOT_LABEL[c.compound] || c.compound || "";
       return String(c.id).includes(q) || c.name.toLowerCase().includes(q) || c.compound.toLowerCase().includes(q) || slotZh.includes(q);
@@ -3072,13 +3374,15 @@
         <div class="rm-row">
           <input type="text" id="rm-card-search" placeholder="搜尋卡名 / 部位 / ID..." value="${esc(cardSearch)}" style="flex:1">
           <label class="rm-chk" style="font-weight:400"><input type="checkbox" id="rm-card-owned" ${onlyOwnedCards ? "checked" : ""}>只看已擁有</label>
+          <label class="rm-chk" style="font-weight:400" title="僅顯示計入官方 2,000 稀有資產上限的 29 種高階／MVP／聖誕卡"><input type="checkbox" id="rm-card-rare" ${onlyRareCards ? "checked" : ""}>只看稀有卡(29)</label>
         </div>
         <div class="rm-list" data-scroll-id="acc-cards">
           ${filtered.slice(0, 300).map((c) => {
             const val = pendingCardEdits.has(c.id) ? pendingCardEdits.get(c.id) : c.count;
             const slotLabel = CARD_SLOT_LABEL[c.compound] || c.compound || "";
+            const rareTag = CLOUD_RARE_CARDS.has(c.id) ? ` <span class="rm-tag w" title="計入 2,000 稀有資產上限">稀有</span>` : "";
             return `<div class="rm-item">
-              <span>${esc(c.name)} <span class="rm-muted">#${c.id}${slotLabel ? " · " + esc(slotLabel) : ""}</span></span>
+              <span>${esc(c.name)}${rareTag} <span class="rm-muted">#${c.id}${slotLabel ? " · " + esc(slotLabel) : ""}</span></span>
               <input type="number" data-card-id="${c.id}" min="0" max="9999" value="${val}" style="width:74px">
             </div>`;
           }).join("") || `<div class="rm-muted">找不到符合條件的卡片。</div>`}
@@ -3429,6 +3733,7 @@
       gearDraft = null;
       pendingCardEdits.clear();
       pendingJewelEdits.clear();
+      rareGearExpanded.clear();
       selectedCharId = "";
     }
     lastRenderedSavePrefix = curPrefix;
@@ -3576,6 +3881,7 @@
     });
     panelEl.querySelector("#rm-audit-open")?.addEventListener("click", () => {
       auditReturnTab = activeTab;
+      rareCleanerOpen = true;
       activeTab = "transfer";
       statusMsg = "";
       renderPanel({ resetScroll: true });
@@ -3590,6 +3896,187 @@
     panelEl.querySelector("#rm-audit-refresh")?.addEventListener("click", () => {
       statusMsg = "已重新計算目前槽位的雲端資產上限健檢。";
       renderPanel();
+    });
+    panelEl.querySelector("#rm-rare-toggle")?.addEventListener("click", () => {
+      rareCleanerOpen = !rareCleanerOpen;
+      renderPanel();
+    });
+    panelEl.querySelectorAll("[data-rare-sub]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        rareCleanerSub = btn.dataset.rareSub;
+        renderPanel();
+      });
+    });
+    panelEl.querySelectorAll("[data-rare-slot]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        rareGearSlotFilter = btn.dataset.rareSlot;
+        renderPanel();
+      });
+    });
+    panelEl.querySelector("#rm-rare-gear-search")?.addEventListener("input", (e) => {
+      rareGearSearch = e.target.value;
+      const pos = e.target.selectionStart;
+      renderPanel();
+      const nextInp = panelEl.querySelector("#rm-rare-gear-search");
+      if (nextInp) {
+        nextInp.focus();
+        nextInp.setSelectionRange(pos, pos);
+      }
+    });
+    panelEl.querySelector("#rm-rare-cleanable-only")?.addEventListener("change", (e) => {
+      rareGearCleanableOnly = e.target.checked;
+      renderPanel();
+    });
+    panelEl.querySelectorAll("[data-rare-exp]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = Number(btn.dataset.rareExp);
+        if (rareGearExpanded.has(id)) rareGearExpanded.delete(id);
+        else rareGearExpanded.add(id);
+        renderPanel();
+      });
+    });
+    panelEl.querySelector("#rm-rare-clean-filtered")?.addEventListener("click", () => {
+      const chars = readJson(CHARS_KEY, []);
+      const acc = readJson(ACCOUNT_KEY, { inventory: [], cards: {}, kafra: 0, materials: {}, jewels: {}, unlocks: [], dust: 0 });
+      if (!Array.isArray(acc.inventory)) return;
+      const eqMap = getEquippedUidMap(chars);
+      const q = rareGearSearch.trim().toLowerCase();
+      let removed = 0;
+      const kept = [];
+      for (const g of acc.inventory) {
+        if (!g || typeof g !== "object") { kept.push(g); continue; }
+        const itemId = Number(g.itemId);
+        const qual = Math.floor(Number(g.quality) || 0);
+        const isRare = qual >= 4 || CLOUD_RARE_ITEMS.has(itemId);
+        const slotKey = getGearSlotKey(itemId);
+        const slotLabel = SPAWN_SLOT_LABEL[slotKey] || "其他";
+        const name = getGearName(g);
+        const matchSlot = rareGearSlotFilter === "all" || slotKey === rareGearSlotFilter;
+        const matchQ = !q || name.toLowerCase().includes(q) || String(itemId).includes(q) || slotLabel.includes(q);
+        const prot = classifyRareGearProtection(g, eqMap);
+        if (isRare && matchSlot && matchQ && prot.cleanable) {
+          removed += 1;
+        } else {
+          kept.push(g);
+        }
+      }
+      if (removed <= 0) {
+        setStatus("目前篩選條件下沒有可安全清理的稀有裸裝。");
+        return;
+      }
+      snapshotBeforeEdit();
+      acc.inventory = kept;
+      writeSaveJson(ACCOUNT_KEY, acc);
+      markPendingReload("清理稀有裸裝", `已安全清理 ${removed} 件未穿戴裸裝稀有裝備（已自動保留穿著中／精煉／插卡／插寶石裝備），全部改完請按上方「立即重新整理套用」。`);
+    });
+    panelEl.querySelectorAll("[data-rare-clean-item]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const targetId = Number(btn.dataset.rareCleanItem);
+        const chars = readJson(CHARS_KEY, []);
+        const acc = readJson(ACCOUNT_KEY, { inventory: [], cards: {}, kafra: 0, materials: {}, jewels: {}, unlocks: [], dust: 0 });
+        if (!Array.isArray(acc.inventory)) return;
+        const eqMap = getEquippedUidMap(chars);
+        let removed = 0;
+        const kept = [];
+        let itemName = `#${targetId}`;
+        for (const g of acc.inventory) {
+          if (g && Number(g.itemId) === targetId) {
+            itemName = getGearName(g);
+            const qual = Math.floor(Number(g.quality) || 0);
+            const isRare = qual >= 4 || CLOUD_RARE_ITEMS.has(targetId);
+            const prot = classifyRareGearProtection(g, eqMap);
+            if (isRare && prot.cleanable) {
+              removed += 1;
+              continue;
+            }
+          }
+          kept.push(g);
+        }
+        if (removed <= 0) return;
+        snapshotBeforeEdit();
+        acc.inventory = kept;
+        writeSaveJson(ACCOUNT_KEY, acc);
+        markPendingReload("清理稀有裸裝", `已安全清理 ${removed} 件「${itemName}」未穿戴裸裝（已保留穿著中／精煉／插卡／插寶石裝備）。`);
+      });
+    });
+    panelEl.querySelectorAll("[data-rare-del-uid]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const uid = btn.dataset.rareDelUid;
+        if (!uid) return;
+        const chars = readJson(CHARS_KEY, []);
+        const eqMap = getEquippedUidMap(chars);
+        if (eqMap.has(uid)) {
+          setStatus("此裝備目前穿在角色身上，為防誤刪已鎖定禁止刪除。");
+          return;
+        }
+        const acc = readJson(ACCOUNT_KEY, { inventory: [], cards: {}, kafra: 0, materials: {}, jewels: {}, unlocks: [], dust: 0 });
+        if (!Array.isArray(acc.inventory)) return;
+        const idx = acc.inventory.findIndex((g) => g && g.uid === uid);
+        if (idx < 0) return;
+        const target = acc.inventory[idx];
+        const name = getGearName(target);
+        snapshotBeforeEdit();
+        acc.inventory.splice(idx, 1);
+        writeSaveJson(ACCOUNT_KEY, acc);
+        markPendingReload("刪除稀有裝", `已從背包移除 1 件「${name}」（如需反悔可於下方還原修改前備份）。`);
+      });
+    });
+    panelEl.querySelector("#rm-rare-card-cap")?.addEventListener("change", (e) => {
+      rareCardCapVal = Math.floor(clampNum(e.target.value, 0, 999, 15));
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-rare-card-trim")?.addEventListener("click", () => {
+      const acc = readJson(ACCOUNT_KEY, { inventory: [], cards: {}, kafra: 0, materials: {}, jewels: {}, unlocks: [], dust: 0 });
+      acc.cards = { ...(acc.cards || {}) };
+      let reduced = 0;
+      let touchedTypes = 0;
+      for (const cid of CLOUD_RARE_CARDS) {
+        const cur = Math.max(0, Math.floor(Number(acc.cards[cid]) || 0));
+        if (cur > rareCardCapVal) {
+          reduced += cur - rareCardCapVal;
+          touchedTypes += 1;
+          if (rareCardCapVal > 0) acc.cards[cid] = rareCardCapVal;
+          else delete acc.cards[cid];
+          pendingCardEdits.delete(cid);
+        }
+      }
+      if (reduced <= 0) {
+        setStatus(`所有背包稀有卡皆未超過 ${rareCardCapVal} 張。`);
+        return;
+      }
+      snapshotBeforeEdit();
+      writeSaveJson(ACCOUNT_KEY, acc);
+      markPendingReload("壓縮稀有卡", `已將 ${touchedTypes} 種背包稀有卡壓縮至上限 ${rareCardCapVal} 張（共省下 ${fmtNum(reduced)} 張額度，已鑲嵌卡片未動）。`);
+    });
+    panelEl.querySelector("#rm-rare-card-search")?.addEventListener("input", (e) => {
+      rareCardSearch = e.target.value;
+      const pos = e.target.selectionStart;
+      renderPanel();
+      const nextInp = panelEl.querySelector("#rm-rare-card-search");
+      if (nextInp) {
+        nextInp.focus();
+        nextInp.setSelectionRange(pos, pos);
+      }
+    });
+    panelEl.querySelector("#rm-rare-card-owned")?.addEventListener("change", (e) => {
+      rareCardOwnedOnly = e.target.checked;
+      renderPanel();
+    });
+    panelEl.querySelectorAll("[data-rare-card-set]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const cid = Number(btn.dataset.rareCardSet);
+        const inp = panelEl.querySelector(`[data-rare-card-inp="${cid}"]`);
+        if (!inp) return;
+        const nextVal = Math.floor(clampNum(inp.value, 0, 9999, 0));
+        const acc = readJson(ACCOUNT_KEY, { inventory: [], cards: {}, kafra: 0, materials: {}, jewels: {}, unlocks: [], dust: 0 });
+        acc.cards = { ...(acc.cards || {}) };
+        snapshotBeforeEdit();
+        if (nextVal > 0) acc.cards[cid] = nextVal;
+        else delete acc.cards[cid];
+        pendingCardEdits.delete(cid);
+        writeSaveJson(ACCOUNT_KEY, acc);
+        markPendingReload("調整稀有卡", `已將背包中的「${getAuditCardName(cid)}」調整為 ${nextVal} 張。`);
+      });
     });
 
     panelEl.querySelectorAll("[data-cfg-chk]").forEach((el) => {
@@ -3927,6 +4414,10 @@
     });
     panelEl.querySelector("#rm-card-owned")?.addEventListener("change", (e) => {
       onlyOwnedCards = e.target.checked;
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-card-rare")?.addEventListener("change", (e) => {
+      onlyRareCards = e.target.checked;
       renderPanel();
     });
     panelEl.querySelector("#rm-card-all1")?.addEventListener("click", () => {
