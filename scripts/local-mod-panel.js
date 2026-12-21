@@ -318,15 +318,21 @@
     }
   }
   let expandedAutoSkill = "";
-  let cachedPlanCharId = "";
+  let autoEditMode = "pve";
+  let cachedPlanKey = "";
   let cachedPlanObj = null;
   let cachedEffectiveMode = null;
   const skillAspectsCache = new Map();
 
   function invalidateAutoCache() {
-    cachedPlanCharId = "";
+    cachedPlanKey = "";
     cachedPlanObj = null;
     cachedEffectiveMode = null;
+  }
+
+  function autoStoreKeyFor(charId, mode) {
+    if (!charId) return "";
+    return mode === "gw" ? "gw:" + charId : charId;
   }
 
   // ---------- 自動選卡方案存取與角色技能／寶箱讀取 ----------
@@ -335,10 +341,11 @@
     return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
   }
 
-  function saveAutoPlan(charId, plan) {
-    if (!charId) return;
+  function saveAutoPlan(charId, plan, mode = "pve") {
+    const key = autoStoreKeyFor(charId, mode);
+    if (!key) return;
     const store = loadAutoStore();
-    store[charId] = plan;
+    store[key] = plan;
     try {
       localStorage.setItem(AUTO_KEY, JSON.stringify(store));
     } catch {}
@@ -399,7 +406,7 @@
     return ch.job || "";
   }
 
-  function buildCharSkillCatalog(ch) {
+  function buildCharSkillCatalog(ch, isGw = false) {
     const bridge = globalThis.__RO_MOD_BRIDGE;
     if (!ch || !bridge || !bridge.skills) return { items: [], maxActive: 4, wtype: "" };
     const effJob = getEffectiveCharJob(ch);
@@ -411,9 +418,16 @@
     } catch {}
     const wtype = ld && ld.weapon ? (ld.weapon.wtype || "") : "";
     const hasShield = !!(ld && ld.shield);
-    let learned = ld && Array.isArray(ld.learned) ? ld.learned : [];
-    if (!learned.length && ch.talents && bridge.talents) {
-      const jobs = typeof bridge.jobChain === "function" ? bridge.jobChain(effJob) : [effJob];
+    const jobs = typeof bridge.jobChain === "function" ? bridge.jobChain(effJob) : [effJob];
+    let learned = ld && Array.isArray(ld.learned) ? [...ld.learned] : [];
+    if (isGw && bridge.talents) {
+      // 公會戰可自由重配天賦與雙專精，因此列出該職業全分支可學技能供勾選排優先序
+      for (const tdef of Object.values(bridge.talents)) {
+        if (tdef && jobs.includes(tdef.job) && tdef.learn && !learned.includes(tdef.learn)) {
+          learned.push(tdef.learn);
+        }
+      }
+    } else if (!learned.length && ch.talents && bridge.talents) {
       learned = [];
       for (const [tid, lv] of Object.entries(ch.talents)) {
         const tdef = bridge.talents[tid];
@@ -478,6 +492,12 @@
         }
       } catch {}
     }
+    if (isGw && bridge.skills) {
+      // 補齊公會戰可用的進階技能（如神官／騎士領主／十字刺客／神射手雙專精進階技）
+      for (const sid of learned) {
+        if (bridge.skills[sid]) pushSkill(sid, false);
+      }
+    }
     const jobRank = typeof bridge.jobChain === "function" ? bridge.jobChain(effJob).length : 1;
     return { items, maxActive: jobRank >= 2 ? 5 : 4, wtype };
   }
@@ -493,10 +513,12 @@
     return out;
   }
 
-  function getCharAutoPlan(ch) {
+  function getCharAutoPlan(ch, mode = "pve") {
+    const isGw = mode === "gw";
     const store = loadAutoStore();
-    const raw = ch && ch.id && store[ch.id] && typeof store[ch.id] === "object" ? store[ch.id] : {};
-    const catalog = ch ? buildCharSkillCatalog(ch) : { items: [], maxActive: 4, wtype: "" };
+    const storeKey = ch && ch.id ? autoStoreKeyFor(ch.id, mode) : "";
+    const raw = storeKey && store[storeKey] && typeof store[storeKey] === "object" ? store[storeKey] : {};
+    const catalog = ch ? buildCharSkillCatalog(ch, isGw) : { items: [], maxActive: 4, wtype: "" };
     const catById = new Map(catalog.items.map((it) => [it.id, it]));
     const savedSkills = Array.isArray(raw.skills) ? raw.skills : [];
     const seen = new Set();
@@ -566,12 +588,22 @@
     };
   }
 
-  function getActiveRunPlan(chOverride) {
+  function getActiveRunPlan(chOverride, gameOverride) {
     const ch = chOverride || runChar || activeChar;
     if (!ch || !ch.id) return null;
-    if (cachedPlanObj && cachedPlanCharId === ch.id) return cachedPlanObj;
-    cachedPlanCharId = ch.id;
-    cachedPlanObj = getCharAutoPlan(ch);
+    const g = gameOverride || activeGame;
+    const isGw = !!(g && g.guildWar);
+    const cacheKey = (isGw ? "gw:" : "pve:") + ch.id;
+    if (cachedPlanObj && cachedPlanKey === cacheKey) return cachedPlanObj;
+    cachedPlanKey = cacheKey;
+    if (isGw) {
+      const gwPlan = getCharAutoPlan(ch, "gw");
+      if (gwPlan.enabled || gwPlan.chestEnabled) {
+        cachedPlanObj = gwPlan;
+        return cachedPlanObj;
+      }
+    }
+    cachedPlanObj = getCharAutoPlan(ch, "pve");
     return cachedPlanObj;
   }
 
@@ -646,7 +678,13 @@
     if (!card) return -999999;
     if (card.id === "potion") return 1;
     const enabledList = plan.skills.filter((s) => s.enabled);
-    const sIdx = enabledList.findIndex((s) => s.id === card.id);
+    let sIdx = enabledList.findIndex((s) => s.id === card.id);
+    if (sIdx < 0 && q && q.guildWar) {
+      const isBasicFn = globalThis.__RO_MOD_BRIDGE?.isBasic;
+      if (typeof isBasicFn === "function" && isBasicFn(card.id)) {
+        sIdx = enabledList.findIndex((s) => isBasicFn(s.id));
+      }
+    }
     if (sIdx < 0) return -10000 + (card.rarity || 0) * 10;
 
     const skillCfg = enabledList[sIdx];
@@ -942,6 +980,11 @@
     restartOnDeath: true,
     maxRuns: 0,
     restartDelaySec: 2.5,
+    gwAutoLock: true,
+    gwHotkeys: true,
+    gwAutoMove: false,
+    gwMoveStyle: "range",
+    gwLootInWar: true,
   };
 
   function loadFarmCfg() {
@@ -950,6 +993,7 @@
       if (!raw || typeof raw !== "object") return { ...DEFAULT_FARM };
       const pace = raw.pace === 1 || raw.pace === 2 || raw.pace === 3 ? raw.pace : 3;
       const moveMode = raw.moveMode === "kite" || raw.moveMode === "stand" ? raw.moveMode : "chase";
+      const gwMoveStyle = raw.gwMoveStyle === "melee" ? "melee" : "range";
       return {
         stageId: typeof raw.stageId === "string" ? raw.stageId : "",
         pace,
@@ -964,6 +1008,11 @@
         restartOnDeath: raw.restartOnDeath !== false,
         maxRuns: Math.floor(clampNum(raw.maxRuns, 0, 9999, 0)),
         restartDelaySec: Number(clampNum(raw.restartDelaySec, 1, 30, 2.5).toFixed(1)),
+        gwAutoLock: raw.gwAutoLock !== false,
+        gwHotkeys: raw.gwHotkeys !== false,
+        gwAutoMove: !!raw.gwAutoMove,
+        gwMoveStyle,
+        gwLootInWar: raw.gwLootInWar !== false,
       };
     } catch {
       return { ...DEFAULT_FARM };
@@ -1355,7 +1404,210 @@
     }, delayMs);
   }
 
+  const gwRuntime = {
+    autoLockedPhase: false,
+    lastTickAt: 0,
+    manualUntil: 0,
+    stuck: { x: 0, y: 0, at: 0, detourUntil: 0, tx: 0, ty: 0 },
+    detourSign: 1,
+    toastEl: null,
+    toastTimer: 0,
+  };
+
+  function showGwToast(text) {
+    if (!document.body) return;
+    if (!gwRuntime.toastEl) {
+      const el = document.createElement("div");
+      el.id = "rm-gw-toast";
+      el.style.cssText = "position:fixed;top:64px;left:50%;transform:translateX(-50%);z-index:2147483001;padding:6px 12px;border-radius:8px;background:rgba(15,23,42,.92);border:1px solid rgba(96,165,250,.55);color:#e2e8f0;font:600 12px/1.35 'Microsoft JhengHei','Noto Sans TC',system-ui,sans-serif;pointer-events:none;box-shadow:0 6px 20px rgba(0,0,0,.45);transition:opacity .2s";
+      document.body.appendChild(el);
+      gwRuntime.toastEl = el;
+    }
+    gwRuntime.toastEl.textContent = text;
+    gwRuntime.toastEl.style.opacity = "1";
+    gwRuntime.toastEl.hidden = false;
+    if (gwRuntime.toastTimer) clearTimeout(gwRuntime.toastTimer);
+    gwRuntime.toastTimer = window.setTimeout(() => {
+      if (gwRuntime.toastEl) {
+        gwRuntime.toastEl.style.opacity = "0";
+        gwRuntime.toastEl.hidden = true;
+      }
+      gwRuntime.toastTimer = 0;
+    }, 1700);
+  }
+
+  function applyGuildWarPath(game, tx, ty) {
+    const px = game.player.x;
+    const py = game.player.y;
+    const d = Math.hypot(tx - px, ty - py);
+    if (d < 10) {
+      game.movePath = null;
+      return;
+    }
+    if (d > 95 && game.walk && typeof game.walk.route === "function") {
+      try {
+        const legs = game.walk.route(px, py, tx, ty);
+        if (legs && legs.length && Array.isArray(legs[0]) && legs[0].length) {
+          game.movePath = legs[0];
+          return;
+        }
+      } catch {}
+    }
+    game.movePath = [{ x: tx, y: ty }];
+  }
+
+  function tickGuildWarAssist(game) {
+    if (!game || !game.guildWar || !game.player) return;
+    activeGame = game;
+    const now = performance.now();
+    if (now - gwRuntime.lastTickAt < 140) return;
+    gwRuntime.lastTickAt = now;
+
+    const dead = !!(game.player.dead || game.guildWar.waiting);
+    const focusBtn = document.querySelector("#guild-war-hud .war-focus");
+    const focusText = focusBtn ? (focusBtn.textContent || "").trim() : "";
+    const metalAttackable = !!(focusBtn && !focusBtn.disabled && (focusText === "鎖定金屬" || focusText === "解除鎖定"));
+
+    // 1. 無敵結束／復活後自動鎖定華麗金屬（本輪只點一次，不搶手動解除鎖定）
+    if (dead || !focusBtn || focusBtn.disabled || focusText === "金屬無敵" || focusText === "防守金屬" || focusText === "金屬已破") {
+      gwRuntime.autoLockedPhase = false;
+    } else if (farmCfg.gwAutoLock && !gwRuntime.autoLockedPhase && focusText === "鎖定金屬") {
+      gwRuntime.autoLockedPhase = true;
+      try { focusBtn.click(); } catch {}
+      showGwToast("無敵結束：已自動鎖定華麗金屬");
+    }
+
+    // 2. 公會戰半自動走位輔助（手動介入 1.5 秒內完全讓權）
+    if (!farmCfg.gwAutoMove || dead || game.state !== "playing") return;
+    if (now < gwRuntime.manualUntil) return;
+
+    const px = game.player.x;
+    const py = game.player.y;
+    const st = gwRuntime.stuck;
+    if (st.detourUntil > now) {
+      game.movePath = [{ x: st.tx, y: st.ty }];
+      return;
+    }
+
+    const pickups = Array.isArray(game.pickups) ? game.pickups : [];
+    const enemies = Array.isArray(game.enemies) ? game.enemies : [];
+    const maxHp = (game.stats && game.stats.maxHp) || 100;
+    const curHp = game.hp ?? game.player.hp ?? maxHp;
+    const lowHp = curHp < maxHp * 0.68;
+    const chestCost = typeof game.chestCost === "function" ? game.chestCost() : 999999;
+    const canAffordChest = (game.zeny || 0) >= chestCost;
+    const isMelee = farmCfg.gwMoveStyle === "melee";
+    const desiredRange = isMelee ? 68 : 225;
+
+    let want = null;
+
+    // 2a. 順手撿近處重要掉落物（低血補肉、免費／開得起的寶箱、經驗寶石）
+    if (farmCfg.gwLootInWar && pickups.length) {
+      let bestScore = -1e12;
+      const gemRange = metalAttackable ? 150 : 320;
+      for (let i = 0; i < pickups.length; i++) {
+        const pk = pickups[i];
+        if (!pk || pk.dead) continue;
+        const d = Math.hypot(pk.x - px, pk.y - py);
+        if (d < 14) continue;
+        let prio = 0;
+        if (pk.kind === "meat" && lowHp && d < 280) prio = 4800;
+        else if (pk.kind === "chest" && pk.warBox && canAffordChest && d < (metalAttackable ? 220 : 420)) prio = 4500;
+        else if (pk.kind === "magnet" && d < 260) prio = 4200;
+        else if ((pk.kind === "gem_blue" || pk.kind === "gem_yellow" || pk.kind === "gem_red" || pk.kind === "gem") && d < gemRange) prio = 3400;
+        else continue;
+        const sc = prio - d;
+        if (sc > bestScore) {
+          bestScore = sc;
+          want = { x: pk.x, y: pk.y };
+        }
+      }
+    }
+
+    // 2b. 攻方且無敵已結束 → 往華麗金屬走位並保持適當輸出距離
+    if (!want && metalAttackable) {
+      const metal = enemies.find((e) => e && e.warId === 0 && !e.dead);
+      const mx = metal ? metal.x : 2240;
+      const my = metal ? metal.y : 1600;
+      const d = Math.hypot(mx - px, my - py);
+      if (d > desiredRange + 28) {
+        const ang = Math.atan2(py - my, px - mx);
+        const stopR = isMelee ? 54 : Math.max(170, desiredRange - 15);
+        want = { x: mx + Math.cos(ang) * stopR, y: my + Math.sin(ang) * stopR };
+      } else {
+        // 已進入安全拆水晶距離，停止移動穩定輸出
+        game.movePath = null;
+        st.at = 0;
+        return;
+      }
+    }
+
+    // 2c. 30 秒無敵期或守方 → 主動刷小怪搶最後一擊衝個人 +5 等
+    if (!want) {
+      let bestMob = null;
+      let bestMobScore = -1e12;
+      for (let i = 0; i < enemies.length; i++) {
+        const en = enemies[i];
+        if (!en || en.dead || en.removed || (en.hp !== undefined && en.hp <= 0)) continue;
+        if (en.warId === 0) continue;
+        const isMob = en.warId < 0;
+        if (!isMob && focusText !== "防守金屬") continue;
+        const d = Math.hypot(en.x - px, en.y - py);
+        if (d > 1400) continue;
+        const hpRatio = en.maxHp > 0 ? (en.hp / en.maxHp) : 1;
+        // 優先搶殘血怪與菁英怪的最後一擊
+        const bonus = (isMob ? 400 : 0) + (en.elite ? 220 : 0) + (hpRatio < 0.45 ? 260 : 0);
+        const sc = bonus - d;
+        if (sc > bestMobScore) {
+          bestMobScore = sc;
+          bestMob = { x: en.x, y: en.y, d };
+        }
+      }
+      if (bestMob) {
+        if (bestMob.d > desiredRange + 20) {
+          want = { x: bestMob.x, y: bestMob.y };
+        } else if (!isMelee && bestMob.d < 110) {
+          const ang = Math.atan2(py - bestMob.y, px - bestMob.x);
+          want = { x: px + Math.cos(ang) * 110, y: py + Math.sin(ang) * 110 };
+        } else {
+          game.movePath = null;
+          st.at = 0;
+          return;
+        }
+      }
+    }
+
+    if (!want) {
+      game.movePath = null;
+      st.at = 0;
+      return;
+    }
+
+    // 防卡牆檢測
+    if (!st.at) {
+      st.x = px; st.y = py; st.at = now;
+    } else if (now - st.at > 900) {
+      const moved = Math.hypot(px - st.x, py - st.y);
+      st.x = px; st.y = py; st.at = now;
+      if (moved < 8) {
+        const baseAng = Math.atan2(want.y - py, want.x - px);
+        const sideAng = baseAng + (Math.PI / 2) * gwRuntime.detourSign;
+        gwRuntime.detourSign *= -1;
+        st.tx = px + Math.cos(sideAng) * 120;
+        st.ty = py + Math.sin(sideAng) * 120;
+        st.detourUntil = now + 650;
+        game.movePath = [{ x: st.tx, y: st.ty }];
+        return;
+      }
+    }
+    applyGuildWarPath(game, want.x, want.y);
+  }
+
   function tickAutoFarm(game) {
+    if (game && game.guildWar) {
+      tickGuildWarAssist(game);
+      return;
+    }
     if (!farmRuntime.running || !game || game.state !== "playing" || !game.player) return;
     activeGame = game;
     farmRuntime.currentRunKills = game.kills || 0;
@@ -1578,19 +1830,19 @@
     wantsAutoLevelUp: (q, ch) => {
       if (q) activeGame = q;
       if (ch) runChar = ch;
-      const p = getActiveRunPlan(ch);
+      const p = getActiveRunPlan(ch, q);
       return !!(p && p.enabled);
     },
     handleLevelUp: (q, hand, ch, onDone) => handleLevelUp(q, hand, ch, onDone),
     wantsAutoDeity: (q) => {
       if (q) activeGame = q;
-      const p = getActiveRunPlan();
+      const p = getActiveRunPlan(null, q);
       return !!(p && p.enabled && p.autoDeity);
     },
     handleSkillDeity: (q, cands, onDone) => handleSkillDeity(q, cands, onDone),
     wantsAutoChest: (q) => {
       if (q) activeGame = q;
-      const p = getActiveRunPlan();
+      const p = getActiveRunPlan(null, q);
       return !!(p && p.chestEnabled);
     },
     handleChest: (q, hand, onDone) => handleChest(q, hand, onDone),
@@ -3498,13 +3750,14 @@
       selectedCharId = getPreferredCharId(chars);
     }
     const ch = chars.find((c) => c.id === selectedCharId) || chars[0];
-    const plan = getCharAutoPlan(ch);
+    const isGwMode = autoEditMode === "gw";
+    const plan = getCharAutoPlan(ch, autoEditMode);
     const catalog = plan._catalog || { items: [], maxActive: 4, wtype: "" };
     const catMap = new Map(catalog.items.map((it) => [it.id, it]));
     const visibleSkills = plan.skills.filter((s) => catMap.has(s.id));
     const enabledCount = visibleSkills.filter((s) => s.enabled).length;
     const enabledNonBasic = visibleSkills.filter((s) => s.enabled && !catMap.get(s.id).isBasic).length;
-    const effMode = activeGame && runChar && runChar.id === ch.id ? getEffectiveRarityMode() : "";
+    const effMode = !isGwMode && activeGame && !activeGame.guildWar && runChar && runChar.id === ch.id ? getEffectiveRarityMode() : "";
 
     return `
       <div class="rm-group">
@@ -3514,12 +3767,20 @@
             ${chars.map((c) => `<option value="${esc(c.id)}" ${c.id === ch.id ? "selected" : ""}>${esc(c.name)} · ${esc(getEffectiveCharJob(c))} (Lv.${c.level ?? 1})${c.id === loggedInCharId ? " [登入中]" : ""}</option>`).join("")}
           </select>
         </div>
-        <label class="rm-chk"><input type="checkbox" data-auto-chk="enabled" ${plan.enabled ? "checked" : ""}>啟用戰鬥自動選技能卡（進場不彈窗，自動照下方順序選取）</label>
-        <label class="rm-chk"><input type="checkbox" data-auto-chk="autoSwitchGold" ${plan.autoSwitchGold ? "checked" : ""}>勾選技能 +1 全滿後，自動從「必定 +1」切換成「必出金卡」</label>
-        <label class="rm-chk"><input type="checkbox" data-auto-chk="chestEnabled" ${plan.chestEnabled ? "checked" : ""}>啟用戰鬥自動選寶箱卡（達上限後自動放逐，全達上限切回原版自動選）</label>
+        <div class="rm-row" style="padding-top:4px;border-top:1px dashed rgba(148,163,184,.2)">
+          <div class="rm-row" style="gap:6px">
+            <button type="button" class="rm-btn xs ${!isGwMode ? "" : "sub"}" data-auto-mode="pve">一般副本／世界王</button>
+            <button type="button" class="rm-btn xs ${isGwMode ? "" : "sub"}" data-auto-mode="gw">公會戰專用</button>
+          </div>
+          ${isGwMode ? `<button type="button" class="rm-btn xs sub" id="rm-auto-copy-pve">從一般副本複製規則</button>` : `<span class="rm-muted">進公會戰會自動切用「公會戰專用」規則</span>`}
+        </div>
+        ${isGwMode ? `<div class="rm-muted">公會戰模式：已自動列出本職業全分支與進階技能供勾選。若此頁未勾選啟用，進公會戰時會自動沿用「一般副本」規則（公會戰卡面由伺服器固定 3 選 1，重抽與金卡切換不適用）。</div>` : ""}
+        <label class="rm-chk"><input type="checkbox" data-auto-chk="enabled" ${plan.enabled ? "checked" : ""}>啟用${isGwMode ? "公會戰" : "戰鬥"}自動選技能卡（進場不彈窗，自動照下方順序選取）</label>
+        ${!isGwMode ? `<label class="rm-chk"><input type="checkbox" data-auto-chk="autoSwitchGold" ${plan.autoSwitchGold ? "checked" : ""}>勾選技能 +1 全滿後，自動從「必定 +1」切換成「必出金卡」</label>` : ""}
+        <label class="rm-chk"><input type="checkbox" data-auto-chk="chestEnabled" ${plan.chestEnabled ? "checked" : ""}>啟用${isGwMode ? "公會戰" : "戰鬥"}自動選寶箱卡（依下方順序自動選擇）</label>
         <div class="rm-row">
-          <label class="rm-chk" style="font-weight:400"><input type="checkbox" data-auto-chk="autoReroll" ${plan.autoReroll ? "checked" : ""}>未命中目標自動翻牌（需開無限翻牌，上限 15 次）</label>
-          <label class="rm-chk" style="font-weight:400"><input type="checkbox" data-auto-chk="autoDeity" ${plan.autoDeity ? "checked" : ""}>自動領神祇</label>
+          ${!isGwMode ? `<label class="rm-chk" style="font-weight:400"><input type="checkbox" data-auto-chk="autoReroll" ${plan.autoReroll ? "checked" : ""}>未命中目標自動翻牌（需開無限翻牌，上限 15 次）</label>` : ""}
+          <label class="rm-chk" style="font-weight:400"><input type="checkbox" data-auto-chk="autoDeity" ${plan.autoDeity ? "checked" : ""}>自動領神祇（Lv.20 自動選排最前的出戰技能）</label>
         </div>
         ${effMode ? `<div class="rm-muted">目前對局品質模式：<b>${effMode === "plus1" ? "必定 +1（尚有技能 +1 未滿）" : effMode === "gold" ? "必出金卡（+1 已全滿）" : esc(effMode)}</b></div>` : ""}
       </div>
@@ -3718,6 +3979,25 @@
           <label class="rm-row" style="gap:6px">結算重開延遲 (秒)<input type="number" id="rm-farm-delay" min="1" max="30" step="0.5" value="${farmCfg.restartDelaySec}" style="width:68px"></label>
         </div>
         <div class="rm-muted">邊剪片掛機建議：把遊戲開在「獨立瀏覽器視窗」不要按最小化（直接被剪片軟體蓋在後面即可），Chrome 就完全不會凍結畫面與掛機心跳。</div>
+      </div>
+
+      <div class="rm-group">
+        <div class="rm-row">
+          <span class="rm-sec">公會戰專用操作輔助（不需啟動上方副本掛機，進公會戰自動生效）</span>
+          <span class="rm-tag ${farmCfg.gwAutoMove ? "inf" : ""}">${farmCfg.gwAutoMove ? "半自動走位：開" : "半自動走位：關"}</span>
+        </div>
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="gwAutoLock" ${farmCfg.gwAutoLock ? "checked" : ""}> 30 秒無敵結束後「自動鎖定華麗金屬」（若手動解除鎖定，本輪不會硬搶重鎖）</label>
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="gwHotkeys" ${farmCfg.gwHotkeys ? "checked" : ""}> 啟用公會戰快捷鍵：<b>T</b> 切換鎖定金屬 · <b>Tab</b> 開關戰況 · <b>G</b> 切換半自動走位</label>
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="gwAutoMove" ${farmCfg.gwAutoMove ? "checked" : ""}> 啟用公會戰半自動走位（無敵期追殘血怪衝個人 +5 等 → 無敵結束走位拆金屬）</label>
+        <div class="rm-row">
+          <span>公會戰走位距離</span>
+          <div class="rm-row" style="gap:4px">
+            <button type="button" class="rm-btn xs ${farmCfg.gwMoveStyle === "range" ? "" : "sub"}" data-gw-style="range">遠程保持距離 (約 225px)</button>
+            <button type="button" class="rm-btn xs ${farmCfg.gwMoveStyle === "melee" ? "" : "sub"}" data-gw-style="melee">近戰貼臉拆金屬 (約 68px)</button>
+          </div>
+        </div>
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="gwLootInWar" ${farmCfg.gwLootInWar ? "checked" : ""}> 半自動走位時順手撿取近處經驗寶石、低血補肉與開得起的寶箱</label>
+        <div class="rm-muted">手動按 WASD／方向鍵或點擊地板移動時，自動走位會立刻讓權 1.5 秒；團戰想切回全手動直接按 <b>G</b> 即可隨時關閉。</div>
       </div>
     `;
   }
@@ -4120,12 +4400,28 @@
       const chars = readJson(CHARS_KEY, []);
       const ch = chars.find((c) => c.id === selectedCharId) || chars[0];
       if (!ch) return;
-      const plan = getCharAutoPlan(ch);
+      const plan = getCharAutoPlan(ch, autoEditMode);
       fn(plan, ch);
-      saveAutoPlan(ch.id, stripPlanForSave(plan));
+      saveAutoPlan(ch.id, stripPlanForSave(plan), autoEditMode);
       if (msg) statusMsg = msg;
       renderPanel();
     };
+    panelEl.querySelectorAll("[data-auto-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        autoEditMode = btn.dataset.autoMode === "gw" ? "gw" : "pve";
+        expandedAutoSkill = "";
+        statusMsg = "";
+        renderPanel();
+      });
+    });
+    panelEl.querySelector("#rm-auto-copy-pve")?.addEventListener("click", () => {
+      const chars = readJson(CHARS_KEY, []);
+      const ch = chars.find((c) => c.id === selectedCharId) || chars[0];
+      if (!ch) return;
+      const pvePlan = stripPlanForSave(getCharAutoPlan(ch, "pve"));
+      saveAutoPlan(ch.id, pvePlan, "gw");
+      setStatus("已從「一般副本」複製選卡與寶箱規則到「公會戰專用」，現在可獨立微調。");
+    });
     panelEl.querySelector("#rm-auto-char")?.addEventListener("change", (e) => {
       selectedCharId = e.target.value;
       expandedAutoSkill = "";
@@ -4302,6 +4598,12 @@
     panelEl.querySelector("#rm-farm-delay")?.addEventListener("change", (e) => {
       saveFarmCfg({ restartDelaySec: Number(clampNum(e.target.value, 1, 30, 2.5).toFixed(1)) });
       renderPanel();
+    });
+    panelEl.querySelectorAll("[data-gw-style]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        saveFarmCfg({ gwMoveStyle: btn.dataset.gwStyle === "melee" ? "melee" : "range" });
+        renderPanel();
+      });
     });
 
     panelEl.querySelector("#rm-char-select")?.addEventListener("change", (e) => {
@@ -6305,6 +6607,12 @@
     else initDps();
   }
 
+  window.addEventListener("pointerdown", (e) => {
+    if (!document.getElementById("guild-war-hud")) return;
+    if (e.target && e.target.closest && (e.target.closest("#ro-local-mod") || e.target.closest("#rm-dps-hud") || e.target.closest("#guild-war-hud"))) return;
+    gwRuntime.manualUntil = performance.now() + 1500;
+  }, true);
+
   window.addEventListener("keydown", (e) => {
     if (e.key === "F8" || e.code === "F8") {
       e.preventDefault();
@@ -6321,6 +6629,40 @@
       e.stopPropagation();
       e.stopImmediatePropagation();
       togglePanel(false);
+    } else if (document.getElementById("guild-war-hud") && (!panelEl || panelEl.hidden) && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      const tgt = e.target;
+      const inInput = !!(tgt && (tgt.tagName === "INPUT" || tgt.tagName === "TEXTAREA" || tgt.tagName === "SELECT" || tgt.isContentEditable));
+      if (inInput) return;
+      const k = (e.key || "").toLowerCase();
+      if (k === "w" || k === "a" || k === "s" || k === "d" || k === "arrowup" || k === "arrowdown" || k === "arrowleft" || k === "arrowright") {
+        gwRuntime.manualUntil = performance.now() + 1500;
+        return;
+      }
+      if (!farmCfg.gwHotkeys || e.repeat) return;
+      if (k === "t") {
+        const btn = document.querySelector("#guild-war-hud .war-focus");
+        if (btn && !btn.disabled) {
+          e.preventDefault();
+          e.stopPropagation();
+          btn.click();
+          const after = (btn.textContent || "").trim();
+          showGwToast(after === "解除鎖定" ? "已鎖定華麗金屬" : "已解除金屬鎖定");
+        }
+      } else if (e.key === "Tab" || e.code === "Tab") {
+        const btn = document.querySelector("#guild-war-hud .war-ranks");
+        if (btn) {
+          e.preventDefault();
+          e.stopPropagation();
+          btn.click();
+        }
+      } else if (k === "g") {
+        e.preventDefault();
+        e.stopPropagation();
+        const next = !farmCfg.gwAutoMove;
+        saveFarmCfg({ gwAutoMove: next });
+        if (!next && activeGame && activeGame.guildWar) activeGame.movePath = null;
+        showGwToast(next ? `公會戰半自動走位：開啟（${farmCfg.gwMoveStyle === "melee" ? "近戰" : "遠程"}）` : "公會戰半自動走位：已關閉（手動）");
+      }
     }
   }, true);
 
