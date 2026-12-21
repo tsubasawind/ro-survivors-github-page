@@ -631,21 +631,24 @@
 
   function resolveRealRunChar(chOverride) {
     if (isRealCharObj(chOverride)) return chOverride;
-    const chars = readChars();
-    if (!chars.length) return null;
+    const hintName = chOverride && typeof chOverride.name === "string" ? chOverride.name : "";
+    // 一般副本無需反覆反序列化存檔：若非公會戰假角色（無 hintName），直接沿用已綁定的真實角色
+    if (!hintName && isRealCharObj(runChar)) return runChar;
+    const rawChars = readJson(CHARS_KEY, []);
+    const chars = Array.isArray(rawChars) ? rawChars : [];
+    if (!chars.length) return isRealCharObj(runChar) ? runChar : (isRealCharObj(activeChar) ? activeChar : null);
     if (loggedInCharId) {
-      const hit = chars.find((c) => c.id === loggedInCharId);
+      const hit = chars.find((c) => c && c.id === loggedInCharId);
       if (hit) return hit;
     }
     let lastCid = "";
     try { lastCid = sessionStorage.getItem(LAST_CHAR_SESSION_KEY) || ""; } catch {}
-    const hintName = chOverride && typeof chOverride.name === "string" ? chOverride.name : "";
     if (hintName) {
       if (lastCid) {
-        const lastHit = chars.find((c) => c.id === lastCid && c.name === hintName);
+        const lastHit = chars.find((c) => c && c.id === lastCid && c.name === hintName);
         if (lastHit) return lastHit;
       }
-      const byName = chars.filter((c) => c.name === hintName);
+      const byName = chars.filter((c) => c && c.name === hintName);
       if (byName.length === 1) return byName[0];
       if (byName.length > 1) {
         const selHit = byName.find((c) => c.id === selectedCharId);
@@ -659,13 +662,13 @@
       }
     }
     if (lastCid) {
-      const hit = chars.find((c) => c.id === lastCid);
+      const hit = chars.find((c) => c && c.id === lastCid);
       if (hit) return hit;
     }
     if (isRealCharObj(runChar)) return runChar;
     if (isRealCharObj(activeChar)) return activeChar;
     if (selectedCharId) {
-      const hit = chars.find((c) => c.id === selectedCharId);
+      const hit = chars.find((c) => c && c.id === selectedCharId);
       if (hit) return hit;
     }
     return chars[0] || null;
