@@ -207,6 +207,36 @@
   const PROGRESS_KEYS = new Set([CHARS_KEY, ACCOUNT_KEY, PETS_KEY, ACH_KEY, COS_KEY]);
   const CHAR_KEY_RE = /^ro-survivors\.(?:run|stages-seen)\.v1\.[\w-]{1,40}$/;
 
+  function isGameProgressKey(key) {
+    return PROGRESS_KEYS.has(key) || CHAR_KEY_RE.test(key);
+  }
+
+  function getProgressStore() {
+    const ps = globalThis.__RO_MOD_PROGRESS_STORAGE;
+    if (ps && typeof ps.getItem === "function" && typeof ps.setItem === "function") return ps;
+    return localStorage;
+  }
+
+  function listProgressStoreKeys() {
+    const store = getProgressStore();
+    if (typeof store.keys === "function") {
+      try { return [...store.keys()]; } catch {}
+    }
+    const out = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k) out.push(k);
+    }
+    return out;
+  }
+
+  async function flushProgressStore() {
+    const ps = globalThis.__RO_MOD_PROGRESS_STORAGE;
+    if (ps && typeof ps.flush === "function") {
+      try { await ps.flush(); } catch {}
+    }
+  }
+
   function getSavePrefix() {
     const fn = globalThis.__RO_MOD_BRIDGE?.saveKey;
     if (typeof fn !== "function") return "";
@@ -225,7 +255,7 @@
   }
 
   function resolveStorageKey(key) {
-    if (PROGRESS_KEYS.has(key) || CHAR_KEY_RE.test(key)) {
+    if (isGameProgressKey(key)) {
       const fn = globalThis.__RO_MOD_BRIDGE?.saveKey;
       if (typeof fn === "function") {
         try {
@@ -244,7 +274,9 @@
 
   function readJson(key, fallback) {
     try {
-      const s = localStorage.getItem(resolveStorageKey(key));
+      const s = isGameProgressKey(key)
+        ? getProgressStore().getItem(resolveStorageKey(key))
+        : localStorage.getItem(key);
       return s ? JSON.parse(s) : fallback;
     } catch {
       return fallback;
@@ -252,7 +284,11 @@
   }
 
   function writeSaveJson(key, value) {
-    localStorage.setItem(resolveStorageKey(key), JSON.stringify(value));
+    if (isGameProgressKey(key)) {
+      getProgressStore().setItem(resolveStorageKey(key), JSON.stringify(value));
+    } else {
+      localStorage.setItem(resolveStorageKey(key), JSON.stringify(value));
+    }
   }
 
   function statCostTo(val) {
@@ -1878,9 +1914,9 @@
 
   globalThis.__RO_MOD = api;
 
-  // ---------- 2.4.0 官方雲端資產上限健檢（對齊 server/game-security.sql） ----------
+  // ---------- 2.5.0 官方雲端資產上限健檢（對齊 server/game-security.sql） ----------
   const CLOUD_RARE_ITEMS = new Set([1124, 1131, 1133, 1138, 1222, 1261, 1262, 1265, 1304, 1370, 1413, 1466, 1528, 1530, 1557, 1558, 1613, 1722, 1734, 1812, 1813, 1913, 1964, 2107, 2108, 2115, 2254, 2255, 2256, 2282, 2311, 2353, 2357, 2367, 2410, 2418, 2419, 2507, 2515, 2614, 2629, 2630, 2678, 2679, 5013, 5038, 13001, 13156, 13160, 13303, 13435]);
-  const CLOUD_RARE_CARDS = new Set([4109, 4113, 4122, 4127, 4142, 4146, 4166, 4185, 4196, 4204, 4206, 4229, 4235, 4243, 4244, 4251, 4293, 4297, 4299, 4313, 4318, 4323, 4324, 4415, 4417, 4625, 4626, 95101, 95102]);
+  const CLOUD_RARE_CARDS = new Set([4109, 4113, 4122, 4127, 4133, 4142, 4146, 4166, 4169, 4185, 4187, 4196, 4204, 4206, 4229, 4235, 4243, 4244, 4251, 4253, 4293, 4297, 4299, 4303, 4313, 4318, 4323, 4324, 4415, 4417, 4625, 4626, 95101, 95102]);
   const CLOUD_LIMITS = {
     rare: 2000,
     kafra: 10000000,
@@ -2036,7 +2072,7 @@
         cur: rareTotal,
         max: CLOUD_LIMITS.rare,
         status: classify(rareTotal, CLOUD_LIMITS.rare),
-        detail: `傳說/稀有裝備 ${fmtNum(rareGearCount)} 件（其中傳說/聖物 ${fmtNum(legendGearCount)}）＋ 29 種稀有/MVP/聖誕卡 ${fmtNum(rareCardCount)} 張（含已鑲嵌）`,
+        detail: `傳說/稀有裝備 ${fmtNum(rareGearCount)} 件（其中傳說/聖物 ${fmtNum(legendGearCount)}）＋ ${CLOUD_RARE_CARDS.size} 種稀有/MVP/活動卡 ${fmtNum(rareCardCount)} 張（含已鑲嵌）`,
       },
       {
         key: "gearCount",
@@ -2383,10 +2419,10 @@
           <button type="button" class="rm-btn xs warn" id="rm-rare-card-trim" ${overCapCount <= 0 ? "disabled" : ""}>一鍵壓縮（可省 ${fmtNum(overCapCount)} 張）</button>
         </div>
         <div class="rm-row">
-          <input type="text" id="rm-rare-card-search" placeholder="搜尋 29 種稀有／MVP／聖誕卡..." value="${esc(rareCardSearch)}" style="flex:1;min-width:140px">
+          <input type="text" id="rm-rare-card-search" placeholder="搜尋 ${CLOUD_RARE_CARDS.size} 種稀有／MVP／活動卡..." value="${esc(rareCardSearch)}" style="flex:1;min-width:140px">
           <label class="rm-chk" style="font-weight:400;font-size:11px"><input type="checkbox" id="rm-rare-card-owned" ${rareCardOwnedOnly ? "checked" : ""}>只看已擁有</label>
         </div>
-        <div class="rm-muted">目前 29 種稀有／MVP／聖誕卡合計 <b>${fmtNum(d.totalRareCards)}</b> 張（背包 ${fmtNum(d.totalRareCardBag)} ＋ 已鑲嵌 ${fmtNum(d.totalRareCardSock)}）。取消勾選「只看已擁有」可查全部 29 種清單。</div>
+        <div class="rm-muted">目前 ${CLOUD_RARE_CARDS.size} 種稀有／MVP／活動卡合計 <b>${fmtNum(d.totalRareCards)}</b> 張（背包 ${fmtNum(d.totalRareCardBag)} ＋ 已鑲嵌 ${fmtNum(d.totalRareCardSock)}）。取消勾選「只看已擁有」可查全部 ${CLOUD_RARE_CARDS.size} 種清單。</div>
         <div class="rm-list" data-scroll-id="rare-card-list" style="max-height:250px">
           ${filteredCards.map((c) => `
             <div class="rm-item">
@@ -2409,7 +2445,7 @@
         <div class="rm-row">
           <div class="rm-row" style="gap:6px">
             <button type="button" class="rm-btn xs ${rareCleanerSub === "gear" ? "" : "sub"}" data-rare-sub="gear">稀有裝備 (${fmtNum(d.totalRareGear)} 件 · 裸裝 ${d.totalCleanableGear})</button>
-            <button type="button" class="rm-btn xs ${rareCleanerSub === "card" ? "" : "sub"}" data-rare-sub="card">29 種稀有卡 (${fmtNum(d.totalRareCards)} 張)</button>
+            <button type="button" class="rm-btn xs ${rareCleanerSub === "card" ? "" : "sub"}" data-rare-sub="card">${CLOUD_RARE_CARDS.size} 種稀有卡 (${fmtNum(d.totalRareCards)} 張)</button>
           </div>
           <button type="button" class="rm-btn xs sub" id="rm-rare-toggle">收合清理器</button>
         </div>
@@ -2485,7 +2521,7 @@
             <button type="button" class="rm-btn xs sub" id="rm-audit-refresh">重新整理</button>
           </div>
         </div>
-        <div class="rm-muted">${slotLabel} · 對齊官方 2.4.0 校驗規則，即時讀取目前存檔計算（暫存修改後會同步更新）。</div>
+        <div class="rm-muted">${slotLabel} · 對齊官方 2.5.0 校驗規則，即時讀取目前存檔計算（暫存修改後會同步更新）。</div>
         <div class="rm-audit-grid">${rowsHtml}</div>
         ${topRareHtml}
         ${issuesHtml}
@@ -2534,15 +2570,16 @@
 
   function collectSaveData() {
     const pref = getSavePrefix();
+    const store = getProgressStore();
     const data = {};
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
+    for (const k of listProgressStoreKeys()) {
       if (!k) continue;
       if (pref && !k.startsWith(pref)) continue;
       const rawKey = pref ? k.slice(pref.length) : k;
-      if (PROGRESS_KEYS.has(rawKey) || CHAR_KEY_RE.test(rawKey)) {
+      if (isGameProgressKey(rawKey)) {
         try {
-          data[rawKey] = JSON.parse(localStorage.getItem(k));
+          const val = store.getItem(k);
+          if (val !== null) data[rawKey] = JSON.parse(val);
         } catch {}
       }
     }
@@ -2582,20 +2619,20 @@
     const snap = readJson(getBackupStorageKey(), null);
     if (!snap || !snap.data) return false;
     const pref = getSavePrefix();
+    const store = getProgressStore();
     const nextKeys = new Set(Object.keys(snap.data));
     const currentKeys = [];
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
+    for (const k of listProgressStoreKeys()) {
       if (!k) continue;
       if (pref && !k.startsWith(pref)) continue;
       const rawKey = pref ? k.slice(pref.length) : k;
-      if (PROGRESS_KEYS.has(rawKey) || CHAR_KEY_RE.test(rawKey)) currentKeys.push({ full: k, raw: rawKey });
+      if (isGameProgressKey(rawKey)) currentKeys.push({ full: k, raw: rawKey });
     }
     for (const item of currentKeys) {
-      if (!nextKeys.has(item.raw)) localStorage.removeItem(item.full);
+      if (!nextKeys.has(item.raw)) store.removeItem(item.full);
     }
     for (const [k, v] of Object.entries(snap.data)) {
-      writeSaveJson(k, v);
+      if (isGameProgressKey(k)) writeSaveJson(k, v);
     }
     return true;
   }
@@ -3626,7 +3663,7 @@
         <div class="rm-row">
           <input type="text" id="rm-card-search" placeholder="搜尋卡名 / 部位 / ID..." value="${esc(cardSearch)}" style="flex:1">
           <label class="rm-chk" style="font-weight:400"><input type="checkbox" id="rm-card-owned" ${onlyOwnedCards ? "checked" : ""}>只看已擁有</label>
-          <label class="rm-chk" style="font-weight:400" title="僅顯示計入官方 2,000 稀有資產上限的 29 種高階／MVP／聖誕卡"><input type="checkbox" id="rm-card-rare" ${onlyRareCards ? "checked" : ""}>只看稀有卡(29)</label>
+          <label class="rm-chk" style="font-weight:400" title="僅顯示計入官方 2,000 稀有資產上限的 ${CLOUD_RARE_CARDS.size} 種高階／MVP／活動卡"><input type="checkbox" id="rm-card-rare" ${onlyRareCards ? "checked" : ""}>只看稀有卡(${CLOUD_RARE_CARDS.size})</label>
         </div>
         <div class="rm-list" data-scroll-id="acc-cards">
           ${filtered.slice(0, 300).map((c) => {
@@ -4150,7 +4187,10 @@
       dragState = { startX: t.clientX, startY: t.clientY, startLeft: rect.left, startTop: rect.top };
     }, { passive: true });
     panelEl.querySelector("#rm-close")?.addEventListener("click", () => togglePanel(false));
-    panelEl.querySelector("#rm-reload-now")?.addEventListener("click", () => location.reload());
+    panelEl.querySelector("#rm-reload-now")?.addEventListener("click", async () => {
+      await flushProgressStore();
+      location.reload();
+    });
     panelEl.querySelectorAll("[data-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
         activeTab = btn.dataset.tab;
@@ -5218,17 +5258,20 @@
         }
         snapshotBeforeEdit();
         const pref = getSavePrefix();
+        const store = getProgressStore();
         const nextKeys = new Set(Object.keys(parsed.data));
         const cur = [];
-        for (let i = 0; i < localStorage.length; i++) {
-          const k = localStorage.key(i);
+        for (const k of listProgressStoreKeys()) {
           if (!k) continue;
           if (pref && !k.startsWith(pref)) continue;
           const rawKey = pref ? k.slice(pref.length) : k;
-          if (PROGRESS_KEYS.has(rawKey) || CHAR_KEY_RE.test(rawKey)) cur.push({ full: k, raw: rawKey });
+          if (isGameProgressKey(rawKey)) cur.push({ full: k, raw: rawKey });
         }
-        for (const item of cur) if (!nextKeys.has(item.raw)) localStorage.removeItem(item.full);
-        for (const [k, v] of Object.entries(parsed.data)) writeSaveJson(k, v);
+        for (const item of cur) if (!nextKeys.has(item.raw)) store.removeItem(item.full);
+        for (const [k, v] of Object.entries(parsed.data)) {
+          if (isGameProgressKey(k)) writeSaveJson(k, v);
+        }
+        await flushProgressStore();
         const hasMod = !!(parsed.modSettings && applyModSettings(parsed.modSettings));
         setStatus(hasMod ? "存檔與選卡／掛機設定已全部匯入，重新整理中…" : "存檔匯入成功，重新整理中…");
         setTimeout(() => location.reload(), 400);
@@ -5279,8 +5322,9 @@
         setStatus("已即時更新 Xbox 搖桿呼叫熱鍵。");
       });
     });
-    panelEl.querySelector("#rm-restore-snap")?.addEventListener("click", () => {
+    panelEl.querySelector("#rm-restore-snap")?.addEventListener("click", async () => {
       if (restoreLastSnapshot()) {
+        await flushProgressStore();
         setStatus("已還原修改前的存檔備份，重新整理中…");
         setTimeout(() => location.reload(), 400);
       }

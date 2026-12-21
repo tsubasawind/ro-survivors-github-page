@@ -265,14 +265,14 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
-  // 13. 戰鬥即時倍率：防禦倍率（hurtPlayer 承受傷害除以防禦倍率，最低扣 1；同時相容 1.8.0 與 2.0.0）
+  // 13. 戰鬥即時倍率：防禦倍率（hurtPlayer 承受傷害除以防禦倍率，最低扣 1；同時相容 2.4.0 與 2.5.0 愛麗絲卡係數）
   results.push(
     applyReplace(
       out,
       "即時金手指：防禦倍率",
-      /if \(s\) return Math\.round\(e \* taken\);([\s\S]{0,420}?)const mitigated = \(e - this\.stats\.armor - this\.buffValue\("armor"\)\) \* \(1 - ([a-zA-Z_$][\w$]*)\) \* \(1 - ([a-zA-Z_$][\w$]*)\(this\.stats\.def\)\);\s*return Math\.max\(1, Math\.round\(mitigated \* taken\)\);/,
-      (_, mid, redVar, Jr) =>
-        `const __dm=Math.max(.1,globalThis.__RO_MOD?.get?.().defMult??1);if (s) return e<=0?0:Math.max(1,Math.round(e * taken / __dm));${mid}const mitigated = (e - this.stats.armor - this.buffValue("armor")) * (1 - ${redVar}) * (1 - ${Jr}(this.stats.def));return Math.max(1, Math.round(mitigated * taken / __dm));`
+      /if \(s\) return Math\.round\(e \* taken\);([\s\S]{0,650}?)const mitigated = \(e - this\.stats\.armor - this\.buffValue\("armor"\)\) \* \(1 - ([a-zA-Z_$][\w$]*)\) \* \(1 - ([a-zA-Z_$][\w$]*)\(this\.stats\.def\)\);\s*return Math\.max\(1, Math\.round\(mitigated \* taken(\s*\*\s*[a-zA-Z_$][\w$]*)?\)\);/,
+      (_, mid, redVar, Jr, extraFactor) =>
+        `const __dm=Math.max(.1,globalThis.__RO_MOD?.get?.().defMult??1);if (s) return e<=0?0:Math.max(1,Math.round(e * taken / __dm));${mid}const mitigated = (e - this.stats.armor - this.buffValue("armor")) * (1 - ${redVar}) * (1 - ${Jr}(this.stats.def));return Math.max(1, Math.round(mitigated * taken${extraFactor || ""} / __dm));`
     )
   );
   out = results.at(-1).code;
@@ -492,6 +492,18 @@ function patchSoulLinkerBundle(code) {
       /const ([a-zA-Z_$][\w$]*)=r\(l\),([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)\[\1\],([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)\(\);return\{slot:e,item:\1,quality:\4,/,
       (_, d, c, xs, u, Jb) =>
         `const ${d}=r(l),${c}=${xs}[${d}],${u}=globalThis.__RO_MOD?.get?.().chestGold?4:${Jb}();return{slot:e,item:${d},quality:${u},`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 6. 2.5.0 IndexedDB 存檔介面橋接（暴露 progressStorage 供 F9 面板同步讀寫與重整前 flush）
+  results.push(
+    applyReplace(
+      out,
+      "2.5.0 IndexedDB 存檔橋接",
+      /const ([a-zA-Z_$][\w$]*)=\{getItem\(t\)\{const e=([a-zA-Z_$][\w$]*)\(t\);return e===null\?\(isProgressKey\(t\)\?progressStorage:localStorage\)\.getItem\(saveKey\(t\)\):/,
+      (_, h1Var, M0Var) =>
+        `globalThis.__RO_MOD_PROGRESS_STORAGE=progressStorage;const ${h1Var}={getItem(t){const e=${M0Var}(t);return e===null?(isProgressKey(t)?progressStorage:localStorage).getItem(saveKey(t)):`
     )
   );
   out = results.at(-1).code;
