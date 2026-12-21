@@ -4,6 +4,7 @@
   const FARM_KEY = "ro-survivors.local-mod.farm.v1";
   const FAB_POS_KEY = "ro-survivors.local-mod.fab.v1";
   const DPS_POS_KEY = "ro-survivors.local-mod.dps.pos.v1";
+  const GW_HUD_POS_KEY = "ro-survivors.local-mod.gw-hud.pos.v1";
   const REPORTS_KEY = "ro-survivors.local-mod.dps-reports.v1";
   const BACKUP_KEY = "ro-survivors.local-mod.last-backup.v1";
   const CHARS_KEY = "ro-survivors.characters.v1";
@@ -1074,6 +1075,9 @@
     restartDelaySec: 2.5,
     gwAutoLock: true,
     gwHotkeys: true,
+    gwAssistHud: true,
+    gwShowKeys: true,
+    gwShowMates: true,
     gwAutoMove: false,
     gwMoveStyle: "range",
     gwLootInWar: true,
@@ -1102,6 +1106,9 @@
         restartDelaySec: Number(clampNum(raw.restartDelaySec, 1, 30, 2.5).toFixed(1)),
         gwAutoLock: raw.gwAutoLock !== false,
         gwHotkeys: raw.gwHotkeys !== false,
+        gwAssistHud: raw.gwAssistHud !== false,
+        gwShowKeys: raw.gwShowKeys !== false,
+        gwShowMates: raw.gwShowMates !== false,
         gwAutoMove: !!raw.gwAutoMove,
         gwMoveStyle,
         gwLootInWar: raw.gwLootInWar !== false,
@@ -1504,7 +1511,642 @@
     detourSign: 1,
     toastEl: null,
     toastTimer: 0,
+    lockedTargetId: null,
+    lockedTargetName: "",
+    suppressCKeyUntil: 0,
+    hudEl: null,
+    hudTimer: 0,
+    hudMinimized: false,
+    hudDrag: null,
+    hudLastSig: "",
+    inWar: false,
   };
+
+  function getActiveGwGame() {
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    const g = (bridge && typeof bridge.getGame === "function" ? bridge.getGame() : null) || activeGame;
+    return g && g.guildWar ? g : null;
+  }
+
+  function isGwOverlayBlocking() {
+    const ids = ["picker", "pause", "options", "npc-dialog", "drop-reveal", "gameover"];
+    for (let i = 0; i < ids.length; i++) {
+      const el = document.getElementById(ids[i]);
+      if (!el || el.hidden || el.classList.contains("hidden")) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== "hidden") return true;
+    }
+    return false;
+  }
+
+  function getGuildWarSnapshot(game) {
+    const g = game || getActiveGwGame();
+    const hudRoot = document.getElementById("guild-war-hud");
+    const focusBtn = hudRoot ? hudRoot.querySelector(".war-focus") : null;
+    const focusText = focusBtn ? (focusBtn.textContent || "").trim() : "";
+    const waitEl = hudRoot ? hudRoot.querySelector(".war-metal-wait") : null;
+    const waitText = waitEl && !waitEl.hidden ? (waitEl.textContent || "").trim() : "";
+    const px = g && g.player ? g.player.x : 0;
+    const py = g && g.player ? g.player.y : 0;
+    const enemies = g && Array.isArray(g.enemies) ? g.enemies : [];
+
+    // 1. 華麗金屬即時狀態與血量
+    let metalHp = 0;
+    let metalMaxHp = 0;
+    const metalObj = enemies.find((e) => e && e.warId === 0 && !e.dead && !e.removed);
+    if (metalObj) {
+      metalHp = Math.max(0, Math.ceil(metalObj.hp || 0));
+      metalMaxHp = Math.max(1, Math.ceil(metalObj.maxHp || (metalObj.def && metalObj.def.hp) || 1));
+    } else {
+      const bossTitle = document.querySelector("#boss-bar .boss-name span:last-child");
+      const rawTitle = bossTitle ? (bossTitle.textContent || "") : "";
+      const m = rawTitle.match(/([\d,]+)\s*\/\s*([\d,]+)/);
+      if (m) {
+        metalHp = Number(m[1].replace(/,/g, "")) || 0;
+        metalMaxHp = Number(m[2].replace(/,/g, "")) || 0;
+      } else if (hudRoot && hudRoot.dataset.hp) {
+        metalHp = Number(hudRoot.dataset.hp) || 0;
+      }
+    }
+    const metalLocked = focusText === "解除鎖定";
+    const metalAttackable = !!(focusBtn && !focusBtn.disabled && (focusText === "鎖定金屬" || focusText === "解除鎖定"));
+    let metalStatus = "可攻擊";
+    if (focusText === "金屬已破") metalStatus = "已擊破";
+    else if (focusText === "防守金屬") metalStatus = "我方防守";
+    else if (focusText === "金屬無敵") metalStatus = waitText ? waitText.replace(/後.*$/, "無敵") : "無敵中";
+    else if (metalLocked) metalStatus = "鎖定中";
+
+    // 2. 敵方玩家與守城敵方 MVP（依類型與 warId 固定排序，避免清單跳動誤點）
+    const foes = [];
+    for (let i = 0; i < enemies.length; i++) {
+      const en = enemies[i];
+      if (!en || en.dead || en.removed || (en.hp !== undefined && en.hp <= 0)) continue;
+      if (en.warId === 0 || en.warId === undefined) continue;
+      const isPlayer = en.warId > 0;
+      const isGuardian = en.warId < 0 && !!en.guardianGuild;
+      if (!isPlayer && !isGuardian) continue;
+      const hp = Math.max(0, Math.ceil(en.hp || 0));
+      const maxHp = Math.max(1, Math.ceil(en.maxHp || (en.def && en.def.hp) || 1));
+      const dist = Math.round(Math.hypot((en.x || 0) - px, (en.y || 0) - py));
+      foes.push({
+        id: en.warId,
+        kind: isPlayer ? "player" : "guardian",
+        name: (en.def && en.def.name) || (isPlayer ? "敵方 #" + en.warId : "守城 MVP"),
+        hp,
+        maxHp,
+        pct: Math.max(0, Math.min(100, Math.round((hp / maxHp) * 100))),
+        dist,
+        x: en.x,
+        y: en.y,
+        ref: en,
+      });
+    }
+    foes.sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === "player" ? -1 : 1;
+      return a.id - b.id;
+    });
+
+    // 3. 我方（自己 ＋ 同公會在線隊友）
+    const mates = [];
+    if (g && g.guildWar) {
+      const meCh = resolveRealRunChar(null);
+      const myMaxHp = Math.max(1, Math.ceil((g.stats && g.stats.maxHp) || 1));
+      const myHp = Math.max(0, Math.min(myMaxHp, Math.ceil(g.hp ?? myMaxHp)));
+      mates.push({
+        id: g.guildWar.me,
+        name: (meCh && meCh.name) || "我方",
+        hp: myHp,
+        maxHp: myMaxHp,
+        pct: Math.max(0, Math.min(100, Math.round((myHp / myMaxHp) * 100))),
+        isMe: true,
+        dead: !!(g.player && g.player.dead) || myHp <= 0,
+      });
+      if (g.guildWar.mates && typeof g.guildWar.mates.forEach === "function") {
+        const mateList = [];
+        g.guildWar.mates.forEach((m, id) => {
+          if (!m) return;
+          const mMax = Math.max(1, Math.ceil(m.mhp || 1));
+          const mHp = Math.max(0, Math.min(mMax, Math.ceil(m.hp || 0)));
+          mateList.push({
+            id: m.id ?? id,
+            name: m.name || ("隊友 #" + id),
+            hp: mHp,
+            maxHp: mMax,
+            pct: Math.max(0, Math.min(100, Math.round((mHp / mMax) * 100))),
+            isMe: false,
+            dead: mHp <= 0,
+          });
+        });
+        mateList.sort((a, b) => (a.id || 0) - (b.id || 0));
+        for (const mt of mateList) mates.push(mt);
+      }
+    }
+
+    // 同步確認目前鎖定狀態
+    if (metalLocked) {
+      gwRuntime.lockedTargetId = 0;
+      gwRuntime.lockedTargetName = "華麗金屬";
+    } else if (gwRuntime.lockedTargetId === 0) {
+      gwRuntime.lockedTargetId = null;
+      gwRuntime.lockedTargetName = "";
+    } else if (gwRuntime.lockedTargetId !== null) {
+      const stillAlive = foes.find((f) => f.id === gwRuntime.lockedTargetId);
+      if (!stillAlive) {
+        const oldName = gwRuntime.lockedTargetName;
+        gwRuntime.lockedTargetId = null;
+        gwRuntime.lockedTargetName = "";
+        if (oldName) showGwToast("鎖定目標已陣亡或離場：" + oldName);
+      } else {
+        gwRuntime.lockedTargetName = stillAlive.name;
+      }
+    }
+
+    return {
+      metal: {
+        hp: metalHp,
+        maxHp: metalMaxHp,
+        pct: metalMaxHp > 0 ? Math.max(0, Math.min(100, Math.round((metalHp / metalMaxHp) * 100))) : 0,
+        locked: metalLocked,
+        attackable: metalAttackable,
+        status: metalStatus,
+        dist: metalObj ? Math.round(Math.hypot(metalObj.x - px, metalObj.y - py)) : null,
+      },
+      foes,
+      mates,
+      lockedId: gwRuntime.lockedTargetId,
+      lockedName: gwRuntime.lockedTargetName,
+    };
+  }
+
+  function lockGuildWarMetal(desired) {
+    const btn = document.querySelector("#guild-war-hud .war-focus");
+    if (!btn || btn.disabled) {
+      const txt = btn ? (btn.textContent || "").trim() : "";
+      showGwToast(txt === "金屬無敵" ? "華麗金屬無敵中，暫時無法鎖定" : txt === "防守金屬" ? "我方防守中，不能攻擊華麗金屬" : "目前無法鎖定華麗金屬");
+      return false;
+    }
+    const curLocked = (btn.textContent || "").trim() === "解除鎖定";
+    if (typeof desired === "boolean" && desired === curLocked) return true;
+    btn.click();
+    const afterLocked = (btn.textContent || "").trim() === "解除鎖定";
+    if (afterLocked) {
+      gwRuntime.lockedTargetId = 0;
+      gwRuntime.lockedTargetName = "華麗金屬";
+      showGwToast("已鎖定：華麗金屬");
+    } else {
+      if (gwRuntime.lockedTargetId === 0) {
+        gwRuntime.lockedTargetId = null;
+        gwRuntime.lockedTargetName = "";
+      }
+      showGwToast("已解除華麗金屬鎖定");
+    }
+    updateGwAssistHud();
+    return true;
+  }
+
+  function lockGuildWarEnemy(warId, silent = false) {
+    const g = getActiveGwGame();
+    if (!g || !g.player || g.player.dead) {
+      if (!silent) showGwToast("陣亡或未進場，無法鎖定目標");
+      return false;
+    }
+    const enemies = Array.isArray(g.enemies) ? g.enemies : [];
+    const target = enemies.find((e) => e && e.warId === warId && !e.dead && !e.removed && (e.hp === undefined || e.hp > 0));
+    if (!target) {
+      if (gwRuntime.lockedTargetId === warId) {
+        gwRuntime.lockedTargetId = null;
+        gwRuntime.lockedTargetName = "";
+      }
+      if (!silent) showGwToast("該目標已陣亡或不在場上");
+      updateGwAssistHud();
+      return false;
+    }
+    // 透過原版 moveTo 觸發內部 selected = target.warId，隨即還原移動路徑，絕不強迫角色走向敵人
+    const prevPath = g.movePath;
+    try { g.moveTo(target.x, target.y); } catch {}
+    g.movePath = prevPath;
+    const name = (target.def && target.def.name) || ("目標 #" + warId);
+    gwRuntime.lockedTargetId = warId;
+    gwRuntime.lockedTargetName = name;
+    if (!silent) showGwToast("已鎖定敵人：" + name + (warId > 0 ? " (#" + warId + ")" : ""));
+    updateGwAssistHud();
+    return true;
+  }
+
+  function cycleGuildWarEnemy() {
+    const g = getActiveGwGame();
+    if (!g || !g.player || g.player.dead) {
+      showGwToast("目前無法鎖定敵方目標");
+      return false;
+    }
+    const snap = getGuildWarSnapshot(g);
+    const players = snap.foes.filter((f) => f.kind === "player");
+    const pool = (players.length ? players : snap.foes).slice().sort((a, b) => a.dist - b.dist || a.id - b.id);
+    if (!pool.length) {
+      showGwToast("目前場上沒有可鎖定的敵方玩家");
+      return false;
+    }
+    const curIdx = pool.findIndex((f) => f.id === gwRuntime.lockedTargetId);
+    const next = curIdx >= 0 ? pool[(curIdx + 1) % pool.length] : pool[0];
+    return lockGuildWarEnemy(next.id, false);
+  }
+
+  function unlockGuildWarTarget(silent = false) {
+    const focusBtn = document.querySelector("#guild-war-hud .war-focus");
+    const isMetalLocked = !!(focusBtn && (focusBtn.textContent || "").trim() === "解除鎖定");
+    if (isMetalLocked && !focusBtn.disabled) {
+      focusBtn.click();
+      gwRuntime.lockedTargetId = null;
+      gwRuntime.lockedTargetName = "";
+      if (!silent) showGwToast("已解除目標鎖定");
+      updateGwAssistHud();
+      return true;
+    }
+    const g = getActiveGwGame();
+    if (g && g.player && !g.player.dead && Array.isArray(g.enemies)) {
+      // 找最近一隻活著的小怪切目標，避免原版 selected 繼續黏在敵方玩家身上
+      let nearestMob = null;
+      let bestD = Infinity;
+      for (const en of g.enemies) {
+        if (!en || en.dead || en.removed || (en.hp !== undefined && en.hp <= 0)) continue;
+        if (!(en.warId < 0) || en.guardianGuild) continue;
+        const d = Math.hypot((en.x || 0) - g.player.x, (en.y || 0) - g.player.y);
+        if (d < bestD) { bestD = d; nearestMob = en; }
+      }
+      if (nearestMob) {
+        const prevPath = g.movePath;
+        try { g.moveTo(nearestMob.x, nearestMob.y); } catch {}
+        g.movePath = prevPath;
+      } else if (focusBtn && !focusBtn.disabled) {
+        // 無小怪時雙擊焦點鈕清回 null
+        focusBtn.click();
+        if ((focusBtn.textContent || "").trim() === "解除鎖定") focusBtn.click();
+      }
+    }
+    gwRuntime.lockedTargetId = null;
+    gwRuntime.lockedTargetName = "";
+    if (!silent) showGwToast("已解除鎖定（改自由／清怪）");
+    updateGwAssistHud();
+    return true;
+  }
+
+  function applyGwHudPos(left, top) {
+    if (!gwRuntime.hudEl) return;
+    const rect = gwRuntime.hudEl.getBoundingClientRect();
+    const w = rect.width || 308;
+    const cl = Math.max(4, Math.min(window.innerWidth - Math.min(w, 120), left));
+    const ct = Math.max(4, Math.min(window.innerHeight - 40, top));
+    gwRuntime.hudEl.style.left = cl + "px";
+    gwRuntime.hudEl.style.top = ct + "px";
+    gwRuntime.hudEl.style.right = "auto";
+  }
+
+  function ensureGwHudToggleBtn() {
+    const hudRoot = document.getElementById("guild-war-hud");
+    if (!hudRoot) return;
+    let btn = hudRoot.querySelector("#rm-gw-hud-btn");
+    if (!btn) {
+      btn = document.createElement("button");
+      btn.type = "button";
+      btn.id = "rm-gw-hud-btn";
+      btn.className = "ro-btn small";
+      btn.title = "開關公會戰輔助小視窗（鍵盤 V ／ 搖桿 View）";
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleGwAssistHud();
+      });
+      const leaveBtn = hudRoot.querySelector(".war-leave");
+      if (leaveBtn && leaveBtn.parentNode === hudRoot) hudRoot.insertBefore(btn, leaveBtn);
+      else hudRoot.appendChild(btn);
+    }
+    const opened = !!(gwRuntime.hudEl && !gwRuntime.hudEl.hidden);
+    btn.textContent = opened ? "輔助 · 開" : "輔助";
+  }
+
+  function ensureGwAssistHud() {
+    if (gwRuntime.hudEl || !document.body) return gwRuntime.hudEl;
+    ensureStyles();
+    const el = document.createElement("div");
+    el.id = "rm-gw-hud";
+    el.hidden = true;
+    ["mousedown", "pointerdown", "touchstart", "wheel"].forEach((ev) => {
+      el.addEventListener(ev, (e) => e.stopPropagation(), ev === "touchstart" ? { passive: true } : undefined);
+    });
+    el.innerHTML = `
+      <div class="gw-head" data-gw-drag="1">
+        <div class="gw-title">
+          <span>公會戰輔助</span>
+          <span class="gw-lock-pill" data-gw-lock-pill>自由目標</span>
+        </div>
+        <div class="gw-head-acts">
+          <button type="button" class="gw-btn" data-gw-act="keys" title="展開／折疊搖桿與鍵盤按鍵提示">鍵位</button>
+          <button type="button" class="gw-btn" data-gw-act="min" title="收合／展開內容">─</button>
+          <button type="button" class="gw-btn" data-gw-act="close" title="關閉小視窗（V / View 重開）">×</button>
+        </div>
+      </div>
+      <div class="gw-body" data-gw-body>
+        <div class="gw-keys" data-gw-keys>
+          <div class="gw-key-item"><kbd>A</kbd><kbd>T</kbd><span>鎖定金屬</span></div>
+          <div class="gw-key-item"><kbd>X</kbd><kbd>R</kbd><span>切敵方玩家</span></div>
+          <div class="gw-key-item"><kbd>B</kbd><kbd>U</kbd><span>解除鎖定</span></div>
+          <div class="gw-key-item"><kbd>Y</kbd><kbd>Tab</kbd><span>開關戰況</span></div>
+          <div class="gw-key-item"><kbd>View</kbd><kbd>V</kbd><span>開關此視窗</span></div>
+          <div class="gw-key-item"><kbd>G</kbd><span>半自動走位</span></div>
+        </div>
+        <div class="gw-sec">
+          <div class="gw-sec-head"><span>華麗金屬</span><span class="gw-sec-sub" data-gw-metal-status>—</span></div>
+          <label class="gw-row gw-metal-row" data-gw-metal-row>
+            <input type="checkbox" data-gw-lock-metal>
+            <div class="gw-row-main">
+              <div class="gw-row-top">
+                <b class="gw-name">華麗金屬</b>
+                <span class="gw-hp-txt" data-gw-metal-hp>—</span>
+              </div>
+              <div class="gw-bar-bg"><div class="gw-bar-fill metal" data-gw-metal-bar style="width:0%"></div></div>
+            </div>
+          </label>
+        </div>
+        <div class="gw-sec">
+          <div class="gw-sec-head">
+            <span>敵方目標（打勾鎖定擊殺）</span>
+            <span class="gw-sec-sub" data-gw-foe-cnt>0 人</span>
+          </div>
+          <div class="gw-list" data-gw-foe-list></div>
+        </div>
+        <div class="gw-sec">
+          <div class="gw-sec-head gw-sec-toggle" data-gw-act="mates">
+            <span data-gw-mates-title>我方同公會玩家（免傷）</span>
+            <span class="gw-sec-sub" data-gw-mate-cnt>0 人</span>
+          </div>
+          <div class="gw-list" data-gw-mate-list></div>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(el);
+    gwRuntime.hudEl = el;
+
+    const saved = readJson(GW_HUD_POS_KEY, null);
+    if (saved && Number.isFinite(saved.left) && Number.isFinite(saved.top)) {
+      applyGwHudPos(saved.left, saved.top);
+    }
+
+    const head = el.querySelector("[data-gw-drag]");
+    if (head) {
+      head.addEventListener("mousedown", (e) => {
+        if (e.target && e.target.closest("button,input,label")) return;
+        const r = el.getBoundingClientRect();
+        gwRuntime.hudDrag = { sx: e.clientX, sy: e.clientY, sl: r.left, st: r.top };
+      });
+      head.addEventListener("touchstart", (e) => {
+        if (e.target && e.target.closest("button,input,label")) return;
+        const t = e.touches && e.touches[0];
+        if (!t) return;
+        const r = el.getBoundingClientRect();
+        gwRuntime.hudDrag = { sx: t.clientX, sy: t.clientY, sl: r.left, st: r.top };
+      }, { passive: true });
+    }
+    window.addEventListener("mousemove", (e) => {
+      if (!gwRuntime.hudDrag || !gwRuntime.hudEl) return;
+      applyGwHudPos(gwRuntime.hudDrag.sl + (e.clientX - gwRuntime.hudDrag.sx), gwRuntime.hudDrag.st + (e.clientY - gwRuntime.hudDrag.sy));
+    });
+    window.addEventListener("mouseup", () => {
+      if (!gwRuntime.hudDrag || !gwRuntime.hudEl) return;
+      const r = gwRuntime.hudEl.getBoundingClientRect();
+      try { localStorage.setItem(GW_HUD_POS_KEY, JSON.stringify({ left: Math.round(r.left), top: Math.round(r.top) })); } catch {}
+      gwRuntime.hudDrag = null;
+    });
+    window.addEventListener("touchmove", (e) => {
+      if (!gwRuntime.hudDrag || !gwRuntime.hudEl || !e.touches || !e.touches[0]) return;
+      const t = e.touches[0];
+      applyGwHudPos(gwRuntime.hudDrag.sl + (t.clientX - gwRuntime.hudDrag.sx), gwRuntime.hudDrag.st + (t.clientY - gwRuntime.hudDrag.sy));
+    }, { passive: true });
+    window.addEventListener("touchend", () => {
+      if (!gwRuntime.hudDrag || !gwRuntime.hudEl) return;
+      const r = gwRuntime.hudEl.getBoundingClientRect();
+      try { localStorage.setItem(GW_HUD_POS_KEY, JSON.stringify({ left: Math.round(r.left), top: Math.round(r.top) })); } catch {}
+      gwRuntime.hudDrag = null;
+    });
+
+    el.addEventListener("click", (e) => {
+      const actEl = e.target && e.target.closest ? e.target.closest("[data-gw-act]") : null;
+      if (!actEl) return;
+      const act = actEl.dataset.gwAct;
+      if (act === "close") {
+        toggleGwAssistHud(false);
+      } else if (act === "min") {
+        gwRuntime.hudMinimized = !gwRuntime.hudMinimized;
+        updateGwAssistHud();
+      } else if (act === "keys") {
+        saveFarmCfg({ gwShowKeys: !farmCfg.gwShowKeys });
+        updateGwAssistHud();
+      } else if (act === "mates") {
+        saveFarmCfg({ gwShowMates: !farmCfg.gwShowMates });
+        updateGwAssistHud();
+      }
+    });
+
+    el.addEventListener("change", (e) => {
+      const inp = e.target;
+      if (!inp || inp.tagName !== "INPUT" || inp.type !== "checkbox") return;
+      if (inp.hasAttribute("data-gw-lock-metal")) {
+        lockGuildWarMetal(inp.checked);
+      } else if (inp.dataset.gwLockEnemy !== undefined) {
+        const wid = Number(inp.dataset.gwLockEnemy);
+        if (inp.checked) lockGuildWarEnemy(wid, false);
+        else unlockGuildWarTarget(false);
+      }
+    });
+
+    return el;
+  }
+
+  function updateGwAssistHud() {
+    const hudRoot = document.getElementById("guild-war-hud");
+    if (!hudRoot) {
+      if (gwRuntime.hudEl && !gwRuntime.hudEl.hidden) gwRuntime.hudEl.hidden = true;
+      gwRuntime.inWar = false;
+      gwRuntime.lockedTargetId = null;
+      gwRuntime.lockedTargetName = "";
+      gwRuntime.hudLastSig = "";
+      return;
+    }
+    gwRuntime.inWar = true;
+    ensureGwHudToggleBtn();
+    const el = gwRuntime.hudEl;
+    if (!el || el.hidden || gwRuntime.hudDrag) return;
+
+    const snap = getGuildWarSnapshot(getActiveGwGame());
+    const pill = el.querySelector("[data-gw-lock-pill]");
+    if (pill) {
+      pill.textContent = snap.lockedId !== null ? ("鎖定：" + (snap.lockedName || "目標")) : "自由目標";
+      pill.classList.toggle("on", snap.lockedId !== null);
+    }
+
+    const bodyEl = el.querySelector("[data-gw-body]");
+    if (bodyEl) bodyEl.hidden = !!gwRuntime.hudMinimized;
+    const minBtn = el.querySelector('[data-gw-act="min"]');
+    if (minBtn) minBtn.textContent = gwRuntime.hudMinimized ? "□" : "─";
+    const keysBtn = el.querySelector('[data-gw-act="keys"]');
+    if (keysBtn) keysBtn.classList.toggle("on", !!farmCfg.gwShowKeys);
+    const keysBox = el.querySelector("[data-gw-keys]");
+    if (keysBox) keysBox.hidden = !farmCfg.gwShowKeys;
+    if (gwRuntime.hudMinimized) return;
+
+    // 更新華麗金屬列
+    const metalChk = el.querySelector("[data-gw-lock-metal]");
+    const metalRow = el.querySelector("[data-gw-metal-row]");
+    const metalStatusEl = el.querySelector("[data-gw-metal-status]");
+    const metalHpEl = el.querySelector("[data-gw-metal-hp]");
+    const metalBarEl = el.querySelector("[data-gw-metal-bar]");
+    if (metalChk) {
+      metalChk.disabled = !snap.metal.attackable;
+      metalChk.checked = !!snap.metal.locked;
+    }
+    if (metalRow) {
+      metalRow.classList.toggle("locked", !!snap.metal.locked);
+      metalRow.classList.toggle("disabled", !snap.metal.attackable);
+    }
+    if (metalStatusEl) metalStatusEl.textContent = snap.metal.status + (snap.metal.dist !== null ? " · 距 " + snap.metal.dist : "");
+    if (metalHpEl) {
+      metalHpEl.textContent = snap.metal.maxHp > 0
+        ? `${snap.metal.hp.toLocaleString("zh-TW")} / ${snap.metal.maxHp.toLocaleString("zh-TW")} (${snap.metal.pct}%)`
+        : `${snap.metal.hp.toLocaleString("zh-TW")}`;
+    }
+    if (metalBarEl) metalBarEl.style.width = snap.metal.pct + "%";
+
+    // 更新敵方目標清單（僅名單 ID 增減時重建 DOM，平時原地更新數值避免中斷滑鼠勾選）
+    const foeCntEl = el.querySelector("[data-gw-foe-cnt]");
+    const foeListEl = el.querySelector("[data-gw-foe-list]");
+    if (foeCntEl) {
+      const pCnt = snap.foes.filter((f) => f.kind === "player").length;
+      const gCnt = snap.foes.length - pCnt;
+      foeCntEl.textContent = gCnt > 0 ? `${pCnt} 玩家 · ${gCnt} MVP` : `${pCnt} 人`;
+    }
+    const foeSig = snap.foes.map((f) => f.kind + ":" + f.id).join("|");
+    if (foeListEl) {
+      if (foeListEl.dataset.sig !== foeSig) {
+        foeListEl.dataset.sig = foeSig;
+        if (!snap.foes.length) {
+          foeListEl.innerHTML = `<div class="gw-empty">場上目前無活著的敵方玩家</div>`;
+        } else {
+          foeListEl.innerHTML = snap.foes.map((f) => `
+            <label class="gw-row" data-gw-foe-row="${f.id}">
+              <input type="checkbox" data-gw-lock-enemy="${f.id}">
+              <div class="gw-row-main">
+                <div class="gw-row-top">
+                  <span class="gw-name-wrap">
+                    <span class="gw-id-tag ${f.kind === "guardian" ? "mvp" : ""}">${f.kind === "guardian" ? "MVP" : "#" + f.id}</span>
+                    <b class="gw-name" data-gw-fname>${esc(f.name)}</b>
+                  </span>
+                  <span class="gw-dist" data-gw-fdist>距 ${f.dist}</span>
+                </div>
+                <div class="gw-row-mid">
+                  <div class="gw-bar-bg"><div class="gw-bar-fill ${f.kind === "guardian" ? "mvp" : "foe"}" data-gw-fbar style="width:${f.pct}%"></div></div>
+                  <span class="gw-hp-txt" data-gw-fhp>${f.hp.toLocaleString("zh-TW")}/${f.maxHp.toLocaleString("zh-TW")}</span>
+                </div>
+              </div>
+            </label>
+          `).join("");
+        }
+      }
+      for (const f of snap.foes) {
+        const row = foeListEl.querySelector(`[data-gw-foe-row="${f.id}"]`);
+        if (!row) continue;
+        const locked = snap.lockedId === f.id;
+        row.classList.toggle("locked", locked);
+        const chk = row.querySelector("input[type=checkbox]");
+        if (chk && chk.checked !== locked) chk.checked = locked;
+        const nameEl = row.querySelector("[data-gw-fname]");
+        if (nameEl && nameEl.textContent !== f.name) nameEl.textContent = f.name;
+        const distEl = row.querySelector("[data-gw-fdist]");
+        if (distEl) distEl.textContent = (locked ? "鎖定 · " : "") + "距 " + f.dist;
+        const barEl = row.querySelector("[data-gw-fbar]");
+        if (barEl) barEl.style.width = f.pct + "%";
+        const hpEl = row.querySelector("[data-gw-fhp]");
+        if (hpEl) hpEl.textContent = `${f.hp.toLocaleString("zh-TW")}/${f.maxHp.toLocaleString("zh-TW")}`;
+      }
+    }
+
+    // 更新同公會玩家清單
+    const mateCntEl = el.querySelector("[data-gw-mate-cnt]");
+    const mateTitleEl = el.querySelector("[data-gw-mates-title]");
+    const mateListEl = el.querySelector("[data-gw-mate-list]");
+    if (mateCntEl) mateCntEl.textContent = `${snap.mates.length} 人`;
+    if (mateTitleEl) mateTitleEl.textContent = (farmCfg.gwShowMates ? "▾ " : "▸ ") + "我方同公會玩家（免傷）";
+    if (mateListEl) {
+      mateListEl.hidden = !farmCfg.gwShowMates;
+      if (farmCfg.gwShowMates) {
+        const mateSig = snap.mates.map((m) => (m.isMe ? "me:" : "m:") + m.id).join("|");
+        if (mateListEl.dataset.sig !== mateSig) {
+          mateListEl.dataset.sig = mateSig;
+          mateListEl.innerHTML = snap.mates.map((m) => `
+            <div class="gw-row mate" data-gw-mate-row="${m.id}">
+              <div class="gw-row-main">
+                <div class="gw-row-top">
+                  <span class="gw-name-wrap">
+                    <span class="gw-id-tag ally">${m.isMe ? "自己" : "#" + m.id}</span>
+                    <b class="gw-name" data-gw-mname>${esc(m.name)}</b>
+                  </span>
+                  <span class="gw-hp-txt" data-gw-mhp>${m.dead ? "陣亡" : `${m.hp.toLocaleString("zh-TW")}/${m.maxHp.toLocaleString("zh-TW")}`}</span>
+                </div>
+                <div class="gw-bar-bg"><div class="gw-bar-fill ally" data-gw-mbar style="width:${m.pct}%"></div></div>
+              </div>
+            </div>
+          `).join("");
+        }
+        for (const m of snap.mates) {
+          const row = mateListEl.querySelector(`[data-gw-mate-row="${m.id}"]`);
+          if (!row) continue;
+          row.classList.toggle("dead", !!m.dead);
+          const hpEl = row.querySelector("[data-gw-mhp]");
+          if (hpEl) hpEl.textContent = m.dead ? "陣亡" : `${m.hp.toLocaleString("zh-TW")}/${m.maxHp.toLocaleString("zh-TW")}`;
+          const barEl = row.querySelector("[data-gw-mbar]");
+          if (barEl) barEl.style.width = m.pct + "%";
+        }
+      }
+    }
+  }
+
+  function toggleGwAssistHud(force, silent = false) {
+    if (!document.body) return;
+    const hudRoot = document.getElementById("guild-war-hud");
+    const el = ensureGwAssistHud();
+    if (!el) return;
+    const next = typeof force === "boolean" ? force : el.hidden;
+    saveFarmCfg({ gwAssistHud: next });
+    if (next && hudRoot) {
+      el.hidden = false;
+      updateGwAssistHud();
+      if (!silent) showGwToast("公會戰輔助小視窗：已開啟");
+    } else {
+      el.hidden = true;
+      if (!silent && hudRoot) showGwToast("公會戰輔助小視窗：已關閉（按 V 或 View 重開）");
+    }
+    ensureGwHudToggleBtn();
+    if (panelEl && !panelEl.hidden && activeTab === "farm") renderPanel();
+  }
+
+  function startGwHudWatcher() {
+    if (gwRuntime.hudTimer) return;
+    gwRuntime.hudTimer = window.setInterval(() => {
+      const hudRoot = document.getElementById("guild-war-hud");
+      if (hudRoot) {
+        if (!gwRuntime.inWar) {
+          gwRuntime.inWar = true;
+          ensureGwAssistHud();
+          ensureGwHudToggleBtn();
+          if (farmCfg.gwAssistHud && gwRuntime.hudEl) gwRuntime.hudEl.hidden = false;
+        }
+        updateGwAssistHud();
+      } else if (gwRuntime.inWar || (gwRuntime.hudEl && !gwRuntime.hudEl.hidden)) {
+        gwRuntime.inWar = false;
+        gwRuntime.lockedTargetId = null;
+        gwRuntime.lockedTargetName = "";
+        if (gwRuntime.hudEl) gwRuntime.hudEl.hidden = true;
+      }
+    }, 280);
+  }
+  if (typeof window !== "undefined") startGwHudWatcher();
 
   function showGwToast(text) {
     if (!document.body) return;
@@ -1566,6 +2208,8 @@
     } else if (farmCfg.gwAutoLock && !gwRuntime.autoLockedPhase && focusText === "鎖定金屬") {
       gwRuntime.autoLockedPhase = true;
       try { focusBtn.click(); } catch {}
+      gwRuntime.lockedTargetId = 0;
+      gwRuntime.lockedTargetName = "華麗金屬";
       showGwToast("無敵結束：已自動鎖定華麗金屬");
     }
 
@@ -1612,6 +2256,24 @@
         if (sc > bestScore) {
           bestScore = sc;
           want = { x: pk.x, y: pk.y };
+        }
+      }
+    }
+
+    // 2a-bis. 若玩家手動打勾鎖定了特定敵方玩家／守城 MVP → 優先保持在該目標輸出距離內追殺
+    if (!want && gwRuntime.lockedTargetId !== null && gwRuntime.lockedTargetId !== 0) {
+      const lockedFoe = enemies.find((e) => e && e.warId === gwRuntime.lockedTargetId && !e.dead && !e.removed && (e.hp === undefined || e.hp > 0));
+      if (lockedFoe) {
+        const d = Math.hypot(lockedFoe.x - px, lockedFoe.y - py);
+        if (d > desiredRange + 24) {
+          want = { x: lockedFoe.x, y: lockedFoe.y };
+        } else if (!isMelee && d < 105) {
+          const ang = Math.atan2(py - lockedFoe.y, px - lockedFoe.x);
+          want = { x: px + Math.cos(ang) * 115, y: py + Math.sin(ang) * 115 };
+        } else {
+          game.movePath = null;
+          st.at = 0;
+          return;
         }
       }
     }
@@ -2861,6 +3523,55 @@
       "#rm-dps-hud .rd-muted{color:#94a3b8;font-size:11px}",
       "#rm-dps-hud .rd-cmp{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:7px;border:1px solid rgba(96,165,250,.38);border-radius:7px;background:rgba(15,23,42,.75)}",
       "#rm-dps-hud .rd-mini{padding:5px 10px;font-size:11px;display:flex;align-items:center;justify-content:space-between;gap:8px}",
+      "#rm-gw-hud{position:fixed;top:64px;right:16px;z-index:2147482999;width:min(316px,calc(100vw - 24px));max-height:calc(100vh - 96px);display:flex;flex-direction:column;background:rgba(16,21,30,.91);backdrop-filter:blur(8px);color:#e6eaf2;border:1px solid rgba(148,163,184,.28);border-radius:9px;box-shadow:0 10px 26px rgba(0,0,0,.48);font:12px/1.38 'Microsoft JhengHei','Noto Sans TC',system-ui,sans-serif;user-select:none}",
+      "#rm-gw-hud[hidden]{display:none}",
+      "#rm-gw-hud *{box-sizing:border-box}",
+      "#rm-gw-hud .gw-head{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 9px;background:rgba(12,16,24,.94);border-bottom:1px solid rgba(148,163,184,.2);border-radius:9px 9px 0 0;cursor:move}",
+      "#rm-gw-hud .gw-title{display:flex;align-items:center;gap:6px;font-weight:700;font-size:12px;color:#f8fafc;min-width:0}",
+      "#rm-gw-hud .gw-lock-pill{padding:1px 6px;border-radius:4px;font-size:10px;font-weight:600;background:rgba(148,163,184,.18);color:#cbd5e1;max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+      "#rm-gw-hud .gw-lock-pill.on{background:rgba(245,158,11,.24);color:#fde68a;border:1px solid rgba(251,191,36,.35)}",
+      "#rm-gw-hud .gw-head-acts{display:flex;align-items:center;gap:4px;flex-shrink:0}",
+      "#rm-gw-hud .gw-btn{background:rgba(148,163,184,.16);color:#e2e8f0;border:none;border-radius:5px;padding:2px 6px;font-size:11px;font-weight:600;cursor:pointer}",
+      "#rm-gw-hud .gw-btn:hover{background:rgba(148,163,184,.3)}",
+      "#rm-gw-hud .gw-btn.on{background:#334155;color:#fde68a}",
+      "#rm-gw-hud .gw-body{padding:7px 9px;overflow-y:auto;display:flex;flex-direction:column;gap:8px}",
+      "#rm-gw-hud .gw-body[hidden]{display:none}",
+      "#rm-gw-hud .gw-keys{display:grid;grid-template-columns:1fr 1fr;gap:4px 6px;padding:6px 7px;border-radius:6px;background:rgba(30,41,59,.62);border:1px solid rgba(148,163,184,.16)}",
+      "#rm-gw-hud .gw-keys[hidden]{display:none}",
+      "#rm-gw-hud .gw-key-item{display:flex;align-items:center;gap:4px;font-size:11px;color:#cbd5e1;white-space:nowrap}",
+      "#rm-gw-hud .gw-key-item kbd{display:inline-block;padding:0 4px;border-radius:3px;background:rgba(15,23,42,.9);border:1px solid rgba(148,163,184,.35);color:#f8fafc;font:700 10px/1.5 ui-monospace,Consolas,monospace}",
+      "#rm-gw-hud .gw-sec{display:flex;flex-direction:column;gap:4px}",
+      "#rm-gw-hud .gw-sec-head{display:flex;align-items:center;justify-content:space-between;font-size:11px;font-weight:700;color:#94a3b8;padding:0 2px}",
+      "#rm-gw-hud .gw-sec-toggle{cursor:pointer}",
+      "#rm-gw-hud .gw-sec-toggle:hover{color:#e2e8f0}",
+      "#rm-gw-hud .gw-sec-sub{font-weight:500;color:#94a3b8;font-size:10px}",
+      "#rm-gw-hud .gw-list{display:flex;flex-direction:column;gap:4px;max-height:210px;overflow-y:auto;padding-right:2px}",
+      "#rm-gw-hud .gw-list[hidden]{display:none}",
+      "#rm-gw-hud .gw-row{display:flex;align-items:center;gap:7px;padding:5px 7px;border-radius:6px;background:rgba(30,41,59,.52);border:1px solid rgba(148,163,184,.16);cursor:pointer;transition:border-color .12s,background .12s}",
+      "#rm-gw-hud .gw-row:hover{border-color:rgba(148,163,184,.42);background:rgba(30,41,59,.78)}",
+      "#rm-gw-hud .gw-row.locked{border-color:rgba(251,191,36,.72);background:rgba(120,53,15,.28)}",
+      "#rm-gw-hud .gw-row.disabled{opacity:.65;cursor:default}",
+      "#rm-gw-hud .gw-row.mate{cursor:default;background:rgba(22,33,48,.48)}",
+      "#rm-gw-hud .gw-row.dead{opacity:.5}",
+      "#rm-gw-hud .gw-row input[type=checkbox]{width:15px;height:15px;margin:0;accent-color:#f59e0b;cursor:pointer;flex-shrink:0}",
+      "#rm-gw-hud .gw-row-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}",
+      "#rm-gw-hud .gw-row-top{display:flex;align-items:center;justify-content:space-between;gap:6px}",
+      "#rm-gw-hud .gw-row-mid{display:flex;align-items:center;gap:6px}",
+      "#rm-gw-hud .gw-row-mid .gw-bar-bg{flex:1}",
+      "#rm-gw-hud .gw-name-wrap{display:flex;align-items:center;gap:4px;min-width:0}",
+      "#rm-gw-hud .gw-name{font-size:12px;color:#f1f5f9;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+      "#rm-gw-hud .gw-id-tag{padding:0 4px;border-radius:3px;font-size:10px;font-weight:700;background:rgba(239,68,68,.22);color:#fca5a5;flex-shrink:0}",
+      "#rm-gw-hud .gw-id-tag.mvp{background:rgba(168,85,247,.25);color:#d8b4fe}",
+      "#rm-gw-hud .gw-id-tag.ally{background:rgba(34,197,94,.2);color:#86efac}",
+      "#rm-gw-hud .gw-dist{font-size:10px;color:#94a3b8;flex-shrink:0}",
+      "#rm-gw-hud .gw-hp-txt{font-size:10px;color:#cbd5e1;font-variant-numeric:tabular-nums;flex-shrink:0}",
+      "#rm-gw-hud .gw-bar-bg{height:5px;border-radius:99px;background:rgba(148,163,184,.18);overflow:hidden}",
+      "#rm-gw-hud .gw-bar-fill{height:100%;border-radius:99px;transition:width .18s linear}",
+      "#rm-gw-hud .gw-bar-fill.metal{background:#eab308}",
+      "#rm-gw-hud .gw-bar-fill.foe{background:#ef4444}",
+      "#rm-gw-hud .gw-bar-fill.mvp{background:#a855f7}",
+      "#rm-gw-hud .gw-bar-fill.ally{background:#22c55e}",
+      "#rm-gw-hud .gw-empty{font-size:11px;color:#94a3b8;padding:4px 2px}",
     ].join("");
     document.head.appendChild(style);
   }
@@ -4080,7 +4791,8 @@
           <span class="rm-tag ${farmCfg.gwAutoMove ? "inf" : ""}">${farmCfg.gwAutoMove ? "半自動走位：開" : "半自動走位：關"}</span>
         </div>
         <label class="rm-chk"><input type="checkbox" data-farm-chk="gwAutoLock" ${farmCfg.gwAutoLock ? "checked" : ""}> 30 秒無敵結束後「自動鎖定華麗金屬」（若手動解除鎖定，本輪不會硬搶重鎖）</label>
-        <label class="rm-chk"><input type="checkbox" data-farm-chk="gwHotkeys" ${farmCfg.gwHotkeys ? "checked" : ""}> 啟用公會戰快捷鍵：<b>T</b> 切換鎖定金屬 · <b>Tab</b> 開關戰況 · <b>G</b> 切換半自動走位</label>
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="gwAssistHud" ${farmCfg.gwAssistHud ? "checked" : ""}> 進公會戰自動顯示「戰鬥輔助小視窗」（可拖移、看鍵位、即時查看華麗金屬與全部玩家血量並打勾鎖定）</label>
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="gwHotkeys" ${farmCfg.gwHotkeys ? "checked" : ""}> 啟用公會戰鍵盤與 Xbox 搖桿快捷鍵：<b>A／T</b> 鎖金屬 · <b>X／R</b> 鎖切敵方玩家 · <b>B／U</b> 解除鎖定 · <b>Y／Tab</b> 開關戰況 · <b>View／V</b> 開關輔助小視窗 · <b>G</b> 半自動走位</label>
         <label class="rm-chk"><input type="checkbox" data-farm-chk="gwAutoMove" ${farmCfg.gwAutoMove ? "checked" : ""}> 啟用公會戰半自動走位（無敵期追殘血怪衝個人 +5 等 → 無敵結束走位拆金屬）</label>
         <div class="rm-row">
           <span>公會戰走位距離</span>
@@ -4651,6 +5363,9 @@
       btn.addEventListener("click", () => {
         const pace = Number(btn.dataset.farmPace);
         saveFarmCfg({ pace });
+        if (key === "gwAssistHud") {
+          toggleGwAssistHud(el.checked, true);
+        }
         if (farmRuntime.running) {
           const bridge = globalThis.__RO_MOD_BRIDGE;
           const g = (bridge && typeof bridge.getGame === "function" ? bridge.getGame() : null) || activeGame;
@@ -4675,6 +5390,9 @@
       el.addEventListener("change", () => {
         const key = el.dataset.farmChk;
         saveFarmCfg({ [key]: el.checked });
+        if (key === "gwAssistHud") {
+          toggleGwAssistHud(el.checked, true);
+        }
         if (farmRuntime.running) {
           if (key === "bgWorker") {
             if (el.checked) startFarmWorker();
@@ -5803,8 +6521,29 @@
     }
     padState.prevCombo = comboDown;
 
-    // 面板未開啟時不處理任何操作，只更新前幀按鍵狀態
+    // 面板未開啟時：若在公會戰戰場內，提供 Xbox 搖桿專用鎖定／戰況／輔助小視窗快捷操作
     if (!panelEl || panelEl.hidden) {
+      if (document.getElementById("guild-war-hud") && farmCfg.gwHotkeys && !isGwOverlayBlocking()) {
+        const glx = (gp.axes && gp.axes[0]) || 0;
+        const gly = (gp.axes && gp.axes[1]) || 0;
+        if (Math.abs(glx) > 0.25 || Math.abs(gly) > 0.25) {
+          gwRuntime.manualUntil = now + 1500;
+        }
+        if (just(0)) {
+          lockGuildWarMetal();
+        } else if (just(2)) {
+          cycleGuildWarEnemy();
+        } else if (just(1)) {
+          unlockGuildWarTarget();
+        } else if (just(3)) {
+          // Y 鍵開關公會戰戰況，並攔截原版手把派發的合成 c 鍵避免同時彈出 #run-stats
+          gwRuntime.suppressCKeyUntil = now + 240;
+          const ranksBtn = document.querySelector("#guild-war-hud .war-ranks");
+          if (ranksBtn) ranksBtn.click();
+        } else if (just(8) && !curBtns[4]) {
+          toggleGwAssistHud();
+        }
+      }
       padState.prevBtns.set(curBtns);
       return;
     }
@@ -6709,11 +7448,17 @@
 
   window.addEventListener("pointerdown", (e) => {
     if (!document.getElementById("guild-war-hud")) return;
-    if (e.target && e.target.closest && (e.target.closest("#ro-local-mod") || e.target.closest("#rm-dps-hud") || e.target.closest("#guild-war-hud"))) return;
+    if (e.target && e.target.closest && (e.target.closest("#ro-local-mod") || e.target.closest("#rm-dps-hud") || e.target.closest("#rm-gw-hud") || e.target.closest("#guild-war-hud"))) return;
     gwRuntime.manualUntil = performance.now() + 1500;
   }, true);
 
   window.addEventListener("keydown", (e) => {
+    if (document.getElementById("guild-war-hud") && performance.now() < gwRuntime.suppressCKeyUntil && (e.key || "").toLowerCase() === "c") {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      return;
+    }
     if (e.key === "F8" || e.code === "F8") {
       e.preventDefault();
       e.stopPropagation();
@@ -6740,14 +7485,21 @@
       }
       if (!farmCfg.gwHotkeys || e.repeat) return;
       if (k === "t") {
-        const btn = document.querySelector("#guild-war-hud .war-focus");
-        if (btn && !btn.disabled) {
-          e.preventDefault();
-          e.stopPropagation();
-          btn.click();
-          const after = (btn.textContent || "").trim();
-          showGwToast(after === "解除鎖定" ? "已鎖定華麗金屬" : "已解除金屬鎖定");
-        }
+        e.preventDefault();
+        e.stopPropagation();
+        lockGuildWarMetal();
+      } else if (k === "r") {
+        e.preventDefault();
+        e.stopPropagation();
+        cycleGuildWarEnemy();
+      } else if (k === "u") {
+        e.preventDefault();
+        e.stopPropagation();
+        unlockGuildWarTarget();
+      } else if (k === "v") {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleGwAssistHud();
       } else if (e.key === "Tab" || e.code === "Tab") {
         const btn = document.querySelector("#guild-war-hud .war-ranks");
         if (btn) {
