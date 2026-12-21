@@ -624,8 +624,54 @@
     };
   }
 
+  function isRealCharObj(ch) {
+    return !!(ch && typeof ch === "object" && typeof ch.id === "string" && ch.id && ch.id !== "dev");
+  }
+
+  function resolveRealRunChar(chOverride) {
+    if (isRealCharObj(chOverride)) return chOverride;
+    const chars = readChars();
+    if (!chars.length) return null;
+    if (loggedInCharId) {
+      const hit = chars.find((c) => c.id === loggedInCharId);
+      if (hit) return hit;
+    }
+    let lastCid = "";
+    try { lastCid = sessionStorage.getItem(LAST_CHAR_SESSION_KEY) || ""; } catch {}
+    const hintName = chOverride && typeof chOverride.name === "string" ? chOverride.name : "";
+    if (hintName) {
+      if (lastCid) {
+        const lastHit = chars.find((c) => c.id === lastCid && c.name === hintName);
+        if (lastHit) return lastHit;
+      }
+      const byName = chars.filter((c) => c.name === hintName);
+      if (byName.length === 1) return byName[0];
+      if (byName.length > 1) {
+        const selHit = byName.find((c) => c.id === selectedCharId);
+        if (selHit) return selHit;
+        const jobHint = chOverride && (chOverride.promotion || chOverride.job);
+        if (jobHint) {
+          const jobHit = byName.find((c) => (c.promotion || c.job) === jobHint || c.job === jobHint);
+          if (jobHit) return jobHit;
+        }
+        return byName[0];
+      }
+    }
+    if (lastCid) {
+      const hit = chars.find((c) => c.id === lastCid);
+      if (hit) return hit;
+    }
+    if (isRealCharObj(runChar)) return runChar;
+    if (isRealCharObj(activeChar)) return activeChar;
+    if (selectedCharId) {
+      const hit = chars.find((c) => c.id === selectedCharId);
+      if (hit) return hit;
+    }
+    return chars[0] || null;
+  }
+
   function getActiveRunPlan(chOverride, gameOverride) {
-    const ch = chOverride || runChar || activeChar;
+    const ch = resolveRealRunChar(chOverride);
     if (!ch || !ch.id) return null;
     const g = gameOverride || activeGame;
     const isGw = !!(g && g.guildWar);
@@ -785,7 +831,8 @@
 
   function handleLevelUp(q, initialHand, ch, onDone) {
     activeGame = q;
-    const plan = getActiveRunPlan(ch);
+    const isGw = !!(q && q.guildWar);
+    const plan = getActiveRunPlan(ch, q);
     let hand = Array.isArray(initialHand) ? [...initialHand] : [];
     if (!hand.length) {
       if (q.state !== "levelup" && typeof onDone === "function") onDone();
@@ -797,15 +844,16 @@
       return;
     }
 
-    const canReroll = !!(plan.autoReroll && cfg.infReroll);
-    const freshIds = getFreshSkillIdSet(q);
-    const plus1Pending = plan.autoSwitchGold ? !areCheckedPlus1Done(q, plan, freshIds) : false;
+    // 公會戰為伺服器固定種子手牌，禁止呼叫 rerollDeck / rerollCard 以免手牌與伺服器不同步
+    const canReroll = !isGw && !!(plan.autoReroll && cfg.infReroll);
+    const freshIds = isGw ? new Set() : getFreshSkillIdSet(q);
+    const plus1Pending = !isGw && plan.autoSwitchGold ? !areCheckedPlus1Done(q, plan, freshIds) : false;
     const enabledList = plan.skills.filter((s) => s.enabled);
-    const hasUnlearnedChecked = enabledList.some((s) => freshIds.has(s.id));
+    const hasUnlearnedChecked = !isGw && enabledList.some((s) => freshIds.has(s.id));
 
     // 重新同步當下品質模式（只算 1 次並快取，供本次重抽共用）
-    cachedEffectiveMode = plan.autoSwitchGold && !q.endless ? (plus1Pending ? "plus1" : "gold") : (cfg.cardRarityMode || "normal");
-    const wantGold = cachedEffectiveMode === "gold";
+    cachedEffectiveMode = isGw ? "normal" : (plan.autoSwitchGold && !q.endless ? (plus1Pending ? "plus1" : "gold") : (cfg.cardRarityMode || "normal"));
+    const wantGold = !isGw && cachedEffectiveMode === "gold";
     let { best, bestScore } = pickBestCard(hand, q, plan);
 
     if (canReroll && typeof q.rerollDeck === "function") {
@@ -852,7 +900,7 @@
 
   function handleSkillDeity(q, candidates, onDone) {
     activeGame = q;
-    const plan = getActiveRunPlan();
+    const plan = getActiveRunPlan(null, q);
     const list = Array.isArray(candidates) && candidates.length ? candidates : (typeof q.skillDeitySkills === "function" ? q.skillDeitySkills() : []);
     if (!list.length) {
       if (q.state !== "levelup" && typeof onDone === "function") onDone();
@@ -861,7 +909,13 @@
     let chosen = list[0];
     if (plan && Array.isArray(plan.skills)) {
       const enabledIds = plan.skills.filter((s) => s.enabled).map((s) => s.id);
-      const found = enabledIds.find((id) => list.includes(id));
+      let found = enabledIds.find((id) => list.includes(id));
+      if (!found && q && q.guildWar) {
+        const isBasicFn = globalThis.__RO_MOD_BRIDGE?.isBasic;
+        if (typeof isBasicFn === "function" && enabledIds.some((id) => isBasicFn(id))) {
+          found = list.find((id) => isBasicFn(id));
+        }
+      }
       if (found) chosen = found;
     }
     q.chooseSkillDeity(chosen);
@@ -947,14 +1001,15 @@
 
   function handleChest(q, initialHand, onDone) {
     activeGame = q;
-    const plan = getActiveRunPlan();
+    const isGw = !!(q && q.guildWar);
+    const plan = getActiveRunPlan(null, q);
     let hand = Array.isArray(initialHand) ? [...initialHand] : [];
     if (!hand.length) {
       if (q.state !== "levelup" && typeof onDone === "function") onDone();
       return;
     }
     if (plan && plan.chestEnabled) {
-      applyChestMaxBans(q, plan);
+      if (!isGw) applyChestMaxBans(q, plan);
       const pickBestChest = (cards) => {
         let best = null;
         let bestScore = -Infinity;
@@ -968,8 +1023,9 @@
         return { best, bestScore };
       };
       let { best, bestScore } = pickBestChest(hand);
-      const goalState = getChestGoalState(q, plan);
-      const canReroll = !!(plan.autoReroll && cfg.infReroll && typeof q.rerollChest === "function");
+      const goalState = isGw ? { hasUncollected: false, hasUnfilled: false } : getChestGoalState(q, plan);
+      // 公會戰寶箱為伺服器固定種子且以物件參考核對 offer.cards.indexOf(card)，嚴禁重抽
+      const canReroll = !isGw && !!(plan.autoReroll && cfg.infReroll && typeof q.rerollChest === "function");
       if (canReroll && goalState.hasUnfilled) {
         for (let tries = 0; tries < 10; tries++) {
           const wantCollect = goalState.hasUncollected && bestScore < 20000 && tries < 6;
@@ -995,7 +1051,7 @@
         q.chooseChest(fallback);
       }
       // 選完後再檢查一次是否剛好達上限，立刻補放逐
-      applyChestMaxBans(q, plan);
+      if (!isGw) applyChestMaxBans(q, plan);
     } else {
       q.chooseChest(hand[0]);
     }
@@ -1820,10 +1876,10 @@
       return next;
     },
     setActiveChar: (ch) => {
-      activeChar = ch && typeof ch === "object" ? ch : null;
+      if (isRealCharObj(ch)) activeChar = ch;
     },
     setLoggedInCharId: (cid) => {
-      const next = typeof cid === "string" ? cid : "";
+      const next = typeof cid === "string" && cid !== "dev" ? cid : "";
       loggedInCharId = next;
       if (next) {
         try { sessionStorage.setItem(LAST_CHAR_SESSION_KEY, next); } catch {}
@@ -1837,19 +1893,19 @@
       }
     },
     setRunChar: (ch) => {
-      runChar = ch && typeof ch === "object" ? ch : null;
-      if (runChar) {
-        activeChar = runChar;
-        if (runChar.id) {
-          loggedInCharId = runChar.id;
-          try { sessionStorage.setItem(LAST_CHAR_SESSION_KEY, runChar.id); } catch {}
-          if (selectedCharId !== runChar.id) {
-            selectedCharId = runChar.id;
-            gearDraftUid = "";
-            gearDraft = null;
-            expandedAutoSkill = "";
-          }
-        }
+      if (!isRealCharObj(ch)) {
+        invalidateAutoCache();
+        return;
+      }
+      runChar = ch;
+      activeChar = runChar;
+      loggedInCharId = runChar.id;
+      try { sessionStorage.setItem(LAST_CHAR_SESSION_KEY, runChar.id); } catch {}
+      if (selectedCharId !== runChar.id) {
+        selectedCharId = runChar.id;
+        gearDraftUid = "";
+        gearDraft = null;
+        expandedAutoSkill = "";
       }
       invalidateAutoCache();
     },
@@ -1865,7 +1921,7 @@
     getEffectiveRarityMode: () => getEffectiveRarityMode(),
     wantsAutoLevelUp: (q, ch) => {
       if (q) activeGame = q;
-      if (ch) runChar = ch;
+      if (isRealCharObj(ch)) runChar = ch;
       const p = getActiveRunPlan(ch, q);
       return !!(p && p.enabled);
     },
