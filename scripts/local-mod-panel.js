@@ -3407,6 +3407,12 @@
   let spawnSkillAllJobs = false;
   let spawnJewelSearch = "";
   let spawnJewelAllColors = false;
+  let petSearch = "";
+  let onlyMissingPets = true;
+  let cosSlotFilter = "all";
+  let cosSourceFilter = "all";
+  let cosSearch = "";
+  let onlyMissingCos = true;
   let statusMsg = "";
 
   function ensureStyles() {
@@ -4320,6 +4326,119 @@
     `;
   }
 
+  const COS_SLOT_META = [
+    { id: "head_top", label: "頭上" },
+    { id: "head_mid", label: "頭中" },
+    { id: "head_low", label: "頭下" },
+    { id: "weapon", label: "武器" },
+    { id: "shield", label: "盾牌" },
+  ];
+  const COS_SLOT_LABEL = Object.fromEntries(COS_SLOT_META.map((s) => [s.id, s.label]));
+  const SPECIAL_DYE_ZH = {
+    "Bronze Sentry": "青銅哨兵 (Bronze Sentry)",
+    "Blood Savage": "血色狂野 (Blood Savage)",
+    "Black Guard": "暗黑衛士 (Black Guard)",
+    "Shadow": "暗影染色 (Shadow)",
+  };
+  const FALLBACK_SPECIAL_DYES = [
+    { name: "Bronze Sentry", hint: "無盡塔第 30 層" },
+    { name: "Blood Savage", hint: "無盡塔第 50 層" },
+    { name: "Black Guard", hint: "無盡塔第 60 層" },
+    { name: "Shadow", hint: "龍之城燈籠祭擊敗邪惡蛇王" },
+  ];
+
+  function getPetEntries() {
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    const raw = readJson(PETS_KEY, { pets: {} });
+    const ownedMap = (raw && raw.pets && typeof raw.pets === "object") ? raw.pets : {};
+    const catalog = bridge && Array.isArray(bridge.pets) ? bridge.pets : [];
+    const seen = new Set();
+    const out = [];
+    for (const def of catalog) {
+      if (!def || !def.id) continue;
+      seen.add(def.id);
+      let name = def.id;
+      try { if (bridge && typeof bridge.petName === "function") name = bridge.petName(def.id) || def.id; } catch {}
+      const own = ownedMap[def.id] || null;
+      out.push({
+        id: def.id,
+        name,
+        egg: def.egg || 0,
+        hasAccDef: !!def.acc,
+        from: def.from || "",
+        secret: !!def.secret,
+        owned: !!own,
+        intimacy: own ? Math.max(0, Math.min(1000, Math.floor(Number(own.intimacy) || 0))) : 0,
+        accOwned: !!(own && own.acc),
+      });
+    }
+    for (const [pid, own] of Object.entries(ownedMap)) {
+      if (seen.has(pid)) continue;
+      out.push({
+        id: pid,
+        name: pid,
+        egg: 0,
+        hasAccDef: !!(own && own.acc),
+        from: "",
+        secret: false,
+        owned: true,
+        intimacy: Math.max(0, Math.min(1000, Math.floor(Number(own && own.intimacy) || 0))),
+        accOwned: !!(own && own.acc),
+      });
+    }
+    return out;
+  }
+
+  function classifyCosmeticSource(def) {
+    if (!def) return { key: "other", label: "其他" };
+    if (Array.isArray(def.kills) && def.kills.length) return { key: "kills", label: "頭目 200 殺" };
+    if (def.ball !== undefined && def.ball !== null) return { key: "ball", label: "節慶／聖誕扭蛋" };
+    if (def.tower) return { key: "tower", label: `無盡塔 ${def.tower} 層` };
+    if (def.drop || def.collection) return { key: "drop", label: "掉落／收藏" };
+    return { key: "other", label: "其他" };
+  }
+
+  function getCosmeticEntries() {
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    const raw = readJson(COS_KEY, { owned: [], worn: {} });
+    const ownedSet = new Set(Array.isArray(raw && raw.owned) ? raw.owned.map(Number) : []);
+    const catalog = bridge && bridge.cosmetics && typeof bridge.cosmetics === "object" ? bridge.cosmetics : {};
+    const out = [];
+    for (const [idStr, def] of Object.entries(catalog)) {
+      const id = Number(idStr);
+      if (!Number.isInteger(id) || !def) continue;
+      let name = "#" + id;
+      try { if (bridge && typeof bridge.cosmeticName === "function") name = bridge.cosmeticName(id) || name; } catch {}
+      const src = classifyCosmeticSource(def);
+      out.push({
+        id,
+        name,
+        slot: def.slot || "other",
+        slotLabel: COS_SLOT_LABEL[def.slot] || def.slot || "其他",
+        sourceKey: src.key,
+        sourceLabel: src.label,
+        owned: ownedSet.has(id),
+      });
+    }
+    out.sort((a, b) => a.id - b.id);
+    return out;
+  }
+
+  function getSpecialDyeEntries() {
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    const ach = readJson(ACH_KEY, null);
+    const ownedSet = new Set(Array.isArray(ach && ach.dyes) ? ach.dyes : []);
+    const catalog = bridge && Array.isArray(bridge.specialDyes) && bridge.specialDyes.length
+      ? bridge.specialDyes
+      : FALLBACK_SPECIAL_DYES;
+    return catalog.map((d) => ({
+      name: d.name,
+      label: SPECIAL_DYE_ZH[d.name] || d.name,
+      hint: d.hint || "",
+      owned: ownedSet.has(d.name),
+    }));
+  }
+
   function renderAccountTab() {
     const acc = readJson(ACCOUNT_KEY, { kafra: 0, dust: 0, materials: {}, cards: {}, jewels: {}, inventory: [], unlocks: [] });
     const mats = acc.materials || {};
@@ -4349,6 +4468,35 @@
       if (!jq) return true;
       return j.key.toLowerCase().includes(jq) || j.name.toLowerCase().includes(jq) || j.eff.toLowerCase().includes(jq);
     });
+
+    const pets = getPetEntries();
+    const ownedPetsCount = pets.filter((p) => p.owned).length;
+    const pq = petSearch.trim().toLowerCase();
+    const filteredPets = pets.filter((p) => {
+      if (onlyMissingPets && p.owned) return false;
+      if (!pq) return true;
+      return p.name.toLowerCase().includes(pq) || p.id.toLowerCase().includes(pq) || String(p.egg).includes(pq);
+    });
+
+    const cosmetics = getCosmeticEntries();
+    const ownedCosCount = cosmetics.filter((c) => c.owned).length;
+    const cosSlotCounts = { all: cosmetics.length };
+    for (const s of COS_SLOT_META) cosSlotCounts[s.id] = 0;
+    for (const c of cosmetics) {
+      if (cosSlotCounts[c.slot] !== undefined) cosSlotCounts[c.slot] += 1;
+    }
+    const cq = cosSearch.trim().toLowerCase();
+    const filteredCos = cosmetics.filter((c) => {
+      if (onlyMissingCos && c.owned) return false;
+      if (cosSlotFilter !== "all" && c.slot !== cosSlotFilter) return false;
+      if (cosSourceFilter !== "all" && c.sourceKey !== cosSourceFilter) return false;
+      if (!cq) return true;
+      return String(c.id).includes(cq) || c.name.toLowerCase().includes(cq) || c.slotLabel.includes(cq) || c.sourceLabel.includes(cq);
+    });
+    const missingFilteredCosCount = filteredCos.filter((c) => !c.owned).length;
+
+    const dyes = getSpecialDyeEntries();
+    const ownedDyesCount = dyes.filter((d) => d.owned).length;
 
     return `
       <div class="rm-group">
@@ -4451,6 +4599,89 @@
       <div class="rm-row">
         <span class="rm-muted">點暫存會寫入帳號存檔，可繼續編輯其他分頁，全部改完再按上方「立即重新整理套用」。</span>
         <button type="button" class="rm-btn" id="rm-save-acc">暫存資源／寶石／卡片修改</button>
+      </div>
+
+      <div class="rm-group">
+        <div class="rm-row">
+          <span class="rm-sec">寵物解鎖與養成（已擁有 ${ownedPetsCount} / ${pets.length} 種 · 不佔雲端資產上限）</span>
+        </div>
+        <div class="rm-row" style="gap:4px;justify-content:flex-start;flex-wrap:wrap">
+          <button type="button" class="rm-btn xs" id="rm-pet-unlock-all-max" ${ownedPetsCount >= pets.length ? "disabled" : ""}>解鎖全部未擁有（滿親密 1000＋飾品）</button>
+          <button type="button" class="rm-btn xs sub" id="rm-pet-unlock-all-base" ${ownedPetsCount >= pets.length ? "disabled" : ""}>解鎖全部未擁有（預設 250）</button>
+          <button type="button" class="rm-btn xs sub" id="rm-pet-max-owned" ${ownedPetsCount === 0 ? "disabled" : ""}>已擁有全滿親密＋飾品</button>
+        </div>
+        <div class="rm-row">
+          <input type="text" id="rm-pet-search" placeholder="搜尋寵物名稱 / ID..." value="${esc(petSearch)}" style="flex:1;min-width:120px">
+          <label class="rm-chk" style="font-weight:400"><input type="checkbox" id="rm-pet-missing" ${onlyMissingPets ? "checked" : ""}>只看未擁有 (${pets.length - ownedPetsCount})</label>
+        </div>
+        <div class="rm-list" data-scroll-id="acc-pets" style="max-height:200px">
+          ${filteredPets.map((p) => `
+            <div class="rm-item">
+              <span>${esc(p.name)}${p.from ? ` <span class="rm-tag">進化</span>` : ""}${p.secret ? ` <span class="rm-tag w">隱藏</span>` : ""} <span class="rm-muted">${esc(p.id)}${p.owned ? ` · 親密 ${p.intimacy}${p.hasAccDef ? (p.accOwned ? " · 有飾品" : " · 無飾品") : ""}` : " · 未擁有"}</span></span>
+              <div class="rm-row" style="gap:4px;flex-shrink:0">
+                ${p.owned ? `
+                  <input type="number" data-pet-intimacy="${esc(p.id)}" min="0" max="1000" value="${p.intimacy}" title="親密度（0～1000，910 忠誠）" style="width:66px">
+                  ${p.hasAccDef ? `<label class="rm-chk" style="font-weight:400;gap:3px"><input type="checkbox" data-pet-acc="${esc(p.id)}" ${p.accOwned ? "checked" : ""}>飾品</label>` : ""}
+                ` : `
+                  <button type="button" class="rm-btn xs sub" data-pet-unlock="${esc(p.id)}" data-pet-mode="base">解鎖</button>
+                  <button type="button" class="rm-btn xs" data-pet-unlock="${esc(p.id)}" data-pet-mode="max">解鎖(滿)</button>
+                `}
+              </div>
+            </div>
+          `).join("") || `<div class="rm-muted">${onlyMissingPets && pets.length > 0 ? "已解鎖全部寵物！" : "找不到符合條件的寵物。"}</div>`}
+        </div>
+      </div>
+
+      <div class="rm-group">
+        <div class="rm-row">
+          <span class="rm-sec">裝備外觀解鎖（已擁有 ${ownedCosCount} / ${cosmetics.length} 種 · 不佔雲端資產上限）</span>
+        </div>
+        <div class="rm-row" style="gap:4px;justify-content:flex-start;flex-wrap:wrap">
+          <button type="button" class="rm-btn xs" id="rm-cos-unlock-filtered" ${missingFilteredCosCount === 0 ? "disabled" : ""}>解鎖目前篩選 (${missingFilteredCosCount} 件)</button>
+          <button type="button" class="rm-btn xs sub" id="rm-cos-unlock-all" ${ownedCosCount >= cosmetics.length ? "disabled" : ""}>解鎖全部未擁有外觀 (${cosmetics.length - ownedCosCount} 件)</button>
+        </div>
+        <div class="rm-row" style="gap:4px;justify-content:flex-start;flex-wrap:wrap">
+          ${[
+            { id: "all", label: `全部 (${cosSlotCounts.all})` },
+            ...COS_SLOT_META.map((s) => ({ id: s.id, label: `${s.label} (${cosSlotCounts[s.id] || 0})` })),
+          ].map((s) => `<button type="button" class="rm-btn xs ${cosSlotFilter === s.id ? "" : "sub"}" data-cos-slot="${s.id}">${esc(s.label)}</button>`).join("")}
+        </div>
+        <div class="rm-row">
+          <select id="rm-cos-source">
+            <option value="all" ${cosSourceFilter === "all" ? "selected" : ""}>全部來源</option>
+            <option value="kills" ${cosSourceFilter === "kills" ? "selected" : ""}>頭目成就 (200殺)</option>
+            <option value="ball" ${cosSourceFilter === "ball" ? "selected" : ""}>節慶／聖誕扭蛋</option>
+            <option value="drop" ${cosSourceFilter === "drop" ? "selected" : ""}>掉落／收藏</option>
+            <option value="tower" ${cosSourceFilter === "tower" ? "selected" : ""}>無盡塔獎勵</option>
+          </select>
+          <input type="text" id="rm-cos-search" placeholder="搜尋外觀名 / ID..." value="${esc(cosSearch)}" style="flex:1;min-width:110px">
+          <label class="rm-chk" style="font-weight:400"><input type="checkbox" id="rm-cos-missing" ${onlyMissingCos ? "checked" : ""}>只看未擁有</label>
+        </div>
+        <div class="rm-list" data-scroll-id="acc-cos" style="max-height:220px">
+          ${filteredCos.slice(0, 260).map((c) => `
+            <div class="rm-item">
+              <span>${esc(c.name)} <span class="rm-muted">#${c.id} · ${esc(c.slotLabel)} · ${esc(c.sourceLabel)}</span></span>
+              ${c.owned ? `<span class="rm-tag ok">已擁有</span>` : `<button type="button" class="rm-btn xs" data-cos-unlock="${c.id}">解鎖</button>`}
+            </div>
+          `).join("") || `<div class="rm-muted">${onlyMissingCos && cosmetics.length > 0 ? "目前篩選條件下的外觀已全數解鎖！" : "找不到符合條件的裝備外觀。"}</div>`}
+          ${filteredCos.length > 260 ? `<div class="rm-muted">僅顯示前 260 筆，可縮小部位／來源篩選或直接按上方「解鎖目前篩選」。</div>` : ""}
+        </div>
+      </div>
+
+      <div class="rm-group">
+        <div class="rm-row">
+          <span class="rm-sec">造型師特殊服裝染色（已解鎖 ${ownedDyesCount} / ${dyes.length} 種）</span>
+          <button type="button" class="rm-btn xs" id="rm-dye-unlock-all" ${ownedDyesCount >= dyes.length ? "disabled" : ""}>一鍵解鎖全部特殊染色</button>
+        </div>
+        <div class="rm-list" style="max-height:150px">
+          ${dyes.map((d) => `
+            <div class="rm-item">
+              <span>${esc(d.label)} <span class="rm-muted">${esc(d.hint)}</span></span>
+              ${d.owned ? `<span class="rm-tag ok">已解鎖</span>` : `<button type="button" class="rm-btn xs" data-dye-unlock="${esc(d.name)}">解鎖</button>`}
+            </div>
+          `).join("")}
+        </div>
+        <div class="rm-muted">寵物、裝備外觀與特殊染色解鎖後皆直接寫入對應全帳號存檔，點上方「立即重新整理套用」即可於遊戲內「外觀／寵物管理員／造型師」使用。</div>
       </div>
     `;
   }
@@ -5628,6 +5859,195 @@
       pendingCardEdits.clear();
       writeSaveJson(ACCOUNT_KEY, acc);
       markPendingReload("資源／寶石／卡片", "已暫存帳號資源、寶石與卡片修改，可繼續編輯其他分頁，全部改完按上方「立即重新整理套用」。");
+    });
+
+    // 寵物／裝備外觀／特殊染色解鎖事件
+    panelEl.querySelector("#rm-pet-search")?.addEventListener("input", (e) => {
+      petSearch = e.target.value;
+      renderPanel();
+      const inp = panelEl.querySelector("#rm-pet-search");
+      if (inp) { inp.focus(); inp.setSelectionRange(petSearch.length, petSearch.length); }
+    });
+    panelEl.querySelector("#rm-pet-missing")?.addEventListener("change", (e) => {
+      onlyMissingPets = e.target.checked;
+      renderPanel();
+    });
+    const mutatePets = (fn, tag, msg) => {
+      const data = readJson(PETS_KEY, { pets: {} });
+      const next = { pets: { ...((data && data.pets && typeof data.pets === "object") ? data.pets : {}) } };
+      snapshotBeforeEdit();
+      const changed = fn(next.pets);
+      if (!changed) return;
+      writeSaveJson(PETS_KEY, next);
+      markPendingReload(tag, msg);
+    };
+    panelEl.querySelectorAll("[data-pet-unlock]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = btn.dataset.petUnlock;
+        const maxMode = btn.dataset.petMode === "max";
+        const entry = getPetEntries().find((p) => p.id === pid);
+        if (!entry) return;
+        mutatePets((map) => {
+          const rec = { intimacy: maxMode ? 1000 : 250, at: Date.now() };
+          if (maxMode && entry.hasAccDef) rec.acc = true;
+          map[pid] = rec;
+          return true;
+        }, "解鎖寵物", `已暫存解鎖寵物「${entry.name}」${maxMode ? "（滿親密 1000" + (entry.hasAccDef ? "＋飾品" : "") + "）" : "（預設親密 250）"}。`);
+      });
+    });
+    panelEl.querySelector("#rm-pet-unlock-all-max")?.addEventListener("click", () => {
+      const entries = getPetEntries().filter((p) => !p.owned);
+      if (!entries.length) return;
+      mutatePets((map) => {
+        const now = Date.now();
+        for (const p of entries) {
+          const rec = { intimacy: 1000, at: now };
+          if (p.hasAccDef) rec.acc = true;
+          map[p.id] = rec;
+        }
+        return true;
+      }, "全寵物解鎖", `已暫存解鎖全部 ${entries.length} 種未擁有寵物（滿親密 1000＋專屬飾品）。`);
+    });
+    panelEl.querySelector("#rm-pet-unlock-all-base")?.addEventListener("click", () => {
+      const entries = getPetEntries().filter((p) => !p.owned);
+      if (!entries.length) return;
+      mutatePets((map) => {
+        const now = Date.now();
+        for (const p of entries) {
+          map[p.id] = { intimacy: 250, at: now };
+        }
+        return true;
+      }, "全寵物解鎖", `已暫存解鎖全部 ${entries.length} 種未擁有寵物（預設親密 250）。`);
+    });
+    panelEl.querySelector("#rm-pet-max-owned")?.addEventListener("click", () => {
+      const entries = getPetEntries().filter((p) => p.owned);
+      if (!entries.length) return;
+      mutatePets((map) => {
+        for (const p of entries) {
+          const cur = map[p.id] || { at: Date.now() };
+          const rec = { ...cur, intimacy: 1000 };
+          if (p.hasAccDef) rec.acc = true;
+          map[p.id] = rec;
+        }
+        return true;
+      }, "寵物滿親密", `已將全部 ${entries.length} 種已擁有寵物設為親密 1000 並補齊專屬飾品。`);
+    });
+    panelEl.querySelectorAll("[data-pet-intimacy]").forEach((inp) => {
+      inp.addEventListener("change", () => {
+        const pid = inp.dataset.petIntimacy;
+        const val = Math.floor(clampNum(inp.value, 0, 1000, 250));
+        mutatePets((map) => {
+          if (!map[pid]) return false;
+          map[pid] = { ...map[pid], intimacy: val };
+          return true;
+        }, "調整寵物親密", `已暫存調整寵物親密度為 ${val}。`);
+      });
+    });
+    panelEl.querySelectorAll("[data-pet-acc]").forEach((chk) => {
+      chk.addEventListener("change", () => {
+        const pid = chk.dataset.petAcc;
+        mutatePets((map) => {
+          if (!map[pid]) return false;
+          const next = { ...map[pid] };
+          if (chk.checked) next.acc = true;
+          else delete next.acc;
+          map[pid] = next;
+          return true;
+        }, "調整寵物飾品", chk.checked ? "已暫存裝上寵物專屬飾品。" : "已暫存卸下寵物專屬飾品。");
+      });
+    });
+
+    panelEl.querySelectorAll("[data-cos-slot]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        cosSlotFilter = btn.dataset.cosSlot;
+        renderPanel();
+      });
+    });
+    panelEl.querySelector("#rm-cos-source")?.addEventListener("change", (e) => {
+      cosSourceFilter = e.target.value;
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-cos-search")?.addEventListener("input", (e) => {
+      cosSearch = e.target.value;
+      renderPanel();
+      const inp = panelEl.querySelector("#rm-cos-search");
+      if (inp) { inp.focus(); inp.setSelectionRange(cosSearch.length, cosSearch.length); }
+    });
+    panelEl.querySelector("#rm-cos-missing")?.addEventListener("change", (e) => {
+      onlyMissingCos = e.target.checked;
+      renderPanel();
+    });
+    const unlockCosmeticIds = (ids, label) => {
+      const clean = [...new Set(ids.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+      if (!clean.length) return;
+      const cur = readJson(COS_KEY, { owned: [], worn: {} });
+      const owned = new Set(Array.isArray(cur && cur.owned) ? cur.owned.map(Number).filter(Number.isInteger) : []);
+      let added = 0;
+      for (const id of clean) {
+        if (!owned.has(id)) {
+          owned.add(id);
+          added += 1;
+        }
+      }
+      if (!added) return;
+      snapshotBeforeEdit();
+      const next = {
+        owned: [...owned].sort((a, b) => a - b),
+        worn: (cur && cur.worn && typeof cur.worn === "object") ? cur.worn : {},
+      };
+      writeSaveJson(COS_KEY, next);
+      markPendingReload("解鎖外觀", label || `已暫存解鎖 ${added} 件裝備外觀，按上方「立即重新整理套用」即可穿戴。`);
+    };
+    panelEl.querySelectorAll("[data-cos-unlock]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = Number(btn.dataset.cosUnlock);
+        const entry = getCosmeticEntries().find((c) => c.id === id);
+        unlockCosmeticIds([id], `已暫存解鎖外觀「${entry ? entry.name : "#" + id}」。`);
+      });
+    });
+    panelEl.querySelector("#rm-cos-unlock-filtered")?.addEventListener("click", () => {
+      const cq = cosSearch.trim().toLowerCase();
+      const list = getCosmeticEntries().filter((c) => {
+        if (c.owned) return false;
+        if (cosSlotFilter !== "all" && c.slot !== cosSlotFilter) return false;
+        if (cosSourceFilter !== "all" && c.sourceKey !== cosSourceFilter) return false;
+        if (!cq) return true;
+        return String(c.id).includes(cq) || c.name.toLowerCase().includes(cq) || c.slotLabel.includes(cq) || c.sourceLabel.includes(cq);
+      });
+      unlockCosmeticIds(list.map((c) => c.id), `已暫存解鎖目前篩選的 ${list.length} 件未擁有裝備外觀。`);
+    });
+    panelEl.querySelector("#rm-cos-unlock-all")?.addEventListener("click", () => {
+      const list = getCosmeticEntries().filter((c) => !c.owned);
+      unlockCosmeticIds(list.map((c) => c.id), `已暫存解鎖全部 ${list.length} 件未擁有裝備外觀。`);
+    });
+
+    const unlockSpecialDyes = (names, label) => {
+      const cur = readJson(ACH_KEY, null);
+      const base = (cur && typeof cur === "object") ? { ...cur } : {};
+      const owned = new Set(Array.isArray(base.dyes) ? base.dyes : []);
+      let added = 0;
+      for (const n of names) {
+        if (n && !owned.has(n)) {
+          owned.add(n);
+          added += 1;
+        }
+      }
+      if (!added) return;
+      snapshotBeforeEdit();
+      base.dyes = [...owned];
+      writeSaveJson(ACH_KEY, base);
+      markPendingReload("解鎖特殊染色", label || `已暫存解鎖 ${added} 種造型師特殊服裝染色。`);
+    };
+    panelEl.querySelectorAll("[data-dye-unlock]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const name = btn.dataset.dyeUnlock;
+        const label = SPECIAL_DYE_ZH[name] || name;
+        unlockSpecialDyes([name], `已暫存解鎖特殊染色「${label}」，重整後即可到南門造型師換色。`);
+      });
+    });
+    panelEl.querySelector("#rm-dye-unlock-all")?.addEventListener("click", () => {
+      const missing = getSpecialDyeEntries().filter((d) => !d.owned).map((d) => d.name);
+      unlockSpecialDyes(missing, `已暫存解鎖全部 ${missing.length} 種造型師特殊服裝染色（青銅哨兵／血色狂野／暗黑衛士／暗影）。`);
     });
 
     // 身上裝備與寶石分頁事件
