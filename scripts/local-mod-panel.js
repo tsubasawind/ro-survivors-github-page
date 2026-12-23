@@ -5235,16 +5235,38 @@
         renderPanel();
       });
     });
-    panelEl.querySelector("#rm-rare-gear-search")?.addEventListener("input", (e) => {
-      rareGearSearch = e.target.value;
-      const pos = e.target.selectionStart;
-      renderPanel();
-      const nextInp = panelEl.querySelector("#rm-rare-gear-search");
-      if (nextInp) {
-        nextInp.focus();
-        nextInp.setSelectionRange(pos, pos);
-      }
-    });
+    const bindSearchInput = (selector, setter) => {
+      const inp = panelEl.querySelector(selector);
+      if (!inp) return;
+      let composing = false;
+      const apply = (el) => {
+        const val = el.value;
+        const pos = el.selectionStart;
+        setter(val);
+        renderPanel();
+        const nextInp = panelEl.querySelector(selector);
+        if (nextInp) {
+          nextInp.focus();
+          try {
+            const p = typeof pos === "number" ? pos : val.length;
+            nextInp.setSelectionRange(p, p);
+          } catch {}
+        }
+      };
+      inp.addEventListener("compositionstart", () => {
+        composing = true;
+      });
+      inp.addEventListener("compositionend", (e) => {
+        composing = false;
+        apply(e.target);
+      });
+      inp.addEventListener("input", (e) => {
+        if (composing || e.isComposing) return;
+        apply(e.target);
+      });
+    };
+
+    bindSearchInput("#rm-rare-gear-search", (v) => { rareGearSearch = v; });
     panelEl.querySelector("#rm-rare-cleanable-only")?.addEventListener("change", (e) => {
       rareGearCleanableOnly = e.target.checked;
       renderPanel();
@@ -5370,16 +5392,7 @@
       writeSaveJson(ACCOUNT_KEY, acc);
       markPendingReload("壓縮稀有卡", `已將 ${touchedTypes} 種背包稀有卡壓縮至上限 ${rareCardCapVal} 張（共省下 ${fmtNum(reduced)} 張額度，已鑲嵌卡片未動）。`);
     });
-    panelEl.querySelector("#rm-rare-card-search")?.addEventListener("input", (e) => {
-      rareCardSearch = e.target.value;
-      const pos = e.target.selectionStart;
-      renderPanel();
-      const nextInp = panelEl.querySelector("#rm-rare-card-search");
-      if (nextInp) {
-        nextInp.focus();
-        nextInp.setSelectionRange(pos, pos);
-      }
-    });
+    bindSearchInput("#rm-rare-card-search", (v) => { rareCardSearch = v; });
     panelEl.querySelector("#rm-rare-card-owned")?.addEventListener("change", (e) => {
       rareCardOwnedOnly = e.target.checked;
       renderPanel();
@@ -5752,16 +5765,7 @@
         pendingCardEdits.set(cid, v);
       });
     });
-    panelEl.querySelector("#rm-card-search")?.addEventListener("input", (e) => {
-      cardSearch = e.target.value;
-      const pos = e.target.selectionStart;
-      renderPanel();
-      const nextInp = panelEl.querySelector("#rm-card-search");
-      if (nextInp) {
-        nextInp.focus();
-        nextInp.setSelectionRange(pos, pos);
-      }
-    });
+    bindSearchInput("#rm-card-search", (v) => { cardSearch = v; });
     panelEl.querySelector("#rm-card-owned")?.addEventListener("change", (e) => {
       onlyOwnedCards = e.target.checked;
       renderPanel();
@@ -5792,16 +5796,7 @@
       jewelColorFilter = e.target.value;
       renderPanel();
     });
-    panelEl.querySelector("#rm-jewel-search")?.addEventListener("input", (e) => {
-      jewelSearch = e.target.value;
-      const pos = e.target.selectionStart;
-      renderPanel();
-      const nextInp = panelEl.querySelector("#rm-jewel-search");
-      if (nextInp) {
-        nextInp.focus();
-        nextInp.setSelectionRange(pos, pos);
-      }
-    });
+    bindSearchInput("#rm-jewel-search", (v) => { jewelSearch = v; });
     panelEl.querySelector("#rm-jewel-owned")?.addEventListener("change", (e) => {
       onlyOwnedJewels = e.target.checked;
       renderPanel();
@@ -5862,12 +5857,7 @@
     });
 
     // 寵物／裝備外觀／特殊染色解鎖事件
-    panelEl.querySelector("#rm-pet-search")?.addEventListener("input", (e) => {
-      petSearch = e.target.value;
-      renderPanel();
-      const inp = panelEl.querySelector("#rm-pet-search");
-      if (inp) { inp.focus(); inp.setSelectionRange(petSearch.length, petSearch.length); }
-    });
+    bindSearchInput("#rm-pet-search", (v) => { petSearch = v; });
     panelEl.querySelector("#rm-pet-missing")?.addEventListener("change", (e) => {
       onlyMissingPets = e.target.checked;
       renderPanel();
@@ -5967,12 +5957,7 @@
       cosSourceFilter = e.target.value;
       renderPanel();
     });
-    panelEl.querySelector("#rm-cos-search")?.addEventListener("input", (e) => {
-      cosSearch = e.target.value;
-      renderPanel();
-      const inp = panelEl.querySelector("#rm-cos-search");
-      if (inp) { inp.focus(); inp.setSelectionRange(cosSearch.length, cosSearch.length); }
-    });
+    bindSearchInput("#rm-cos-search", (v) => { cosSearch = v; });
     panelEl.querySelector("#rm-cos-missing")?.addEventListener("change", (e) => {
       onlyMissingCos = e.target.checked;
       renderPanel();
@@ -6158,16 +6143,7 @@
       gearJewelAllColors = e.target.checked;
       renderPanel();
     });
-    panelEl.querySelector("#rm-gj-search")?.addEventListener("input", (e) => {
-      gearJewelSearch = e.target.value;
-      const pos = e.target.selectionStart;
-      renderPanel();
-      const nextInp = panelEl.querySelector("#rm-gj-search");
-      if (nextInp) {
-        nextInp.focus();
-        nextInp.setSelectionRange(pos, pos);
-      }
-    });
+    bindSearchInput("#rm-gj-search", (v) => { gearJewelSearch = v; });
     panelEl.querySelectorAll("[data-gear-jewel]").forEach((sel) => {
       sel.addEventListener("change", () => {
         if (!gearDraft) return;
@@ -6252,16 +6228,7 @@
         renderPanel();
       });
     });
-    panelEl.querySelector("#rm-spawn-search")?.addEventListener("input", (e) => {
-      spawnSearch = e.target.value;
-      const pos = e.target.selectionStart;
-      renderPanel();
-      const nextInp = panelEl.querySelector("#rm-spawn-search");
-      if (nextInp) {
-        nextInp.focus();
-        nextInp.setSelectionRange(pos, pos);
-      }
-    });
+    bindSearchInput("#rm-spawn-search", (v) => { spawnSearch = v; });
     panelEl.querySelector("#rm-spawn-job-only")?.addEventListener("change", (e) => {
       spawnJobOnly = e.target.checked;
       renderPanel();
@@ -6360,16 +6327,7 @@
       spawnJewelAllColors = e.target.checked;
       renderPanel();
     });
-    panelEl.querySelector("#rm-sj-search")?.addEventListener("input", (e) => {
-      spawnJewelSearch = e.target.value;
-      const pos = e.target.selectionStart;
-      renderPanel();
-      const nextInp = panelEl.querySelector("#rm-sj-search");
-      if (nextInp) {
-        nextInp.focus();
-        nextInp.setSelectionRange(pos, pos);
-      }
-    });
+    bindSearchInput("#rm-sj-search", (v) => { spawnJewelSearch = v; });
     panelEl.querySelectorAll("[data-spawn-jewel]").forEach((sel) => {
       sel.addEventListener("change", () => {
         const hole = Number(sel.dataset.spawnJewel);
