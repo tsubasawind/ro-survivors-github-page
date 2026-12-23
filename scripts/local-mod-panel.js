@@ -1074,6 +1074,7 @@
     skipDropReveal: true,
     bgWorker: true,
     audioKeepAlive: true,
+    preventIdleKick: true,
     autoRestart: true,
     restartOnDeath: true,
     maxRuns: 0,
@@ -1123,6 +1124,7 @@
         skipDropReveal: raw.skipDropReveal !== false,
         bgWorker: raw.bgWorker !== false,
         audioKeepAlive: raw.audioKeepAlive !== false,
+        preventIdleKick: raw.preventIdleKick !== false,
         autoRestart: raw.autoRestart !== false,
         restartOnDeath: raw.restartOnDeath !== false,
         maxRuns: Math.floor(clampNum(raw.maxRuns, 0, 9999, 0)),
@@ -1177,6 +1179,7 @@
     startedAt: 0,
     lastRafAdvanceAt: 0,
     lastWorkerPumpAt: 0,
+    lastIdleTouchAt: 0,
     inWorkerPump: false,
     lastAiTickAt: 0,
     detourSign: 1,
@@ -1419,16 +1422,22 @@
 
   function pumpBackgroundGameStep() {
     if (!farmRuntime.running) return;
+    const nowWall = Date.now();
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    // 掛機／等王待機期間每 60 秒主動刷新原版活躍時間戳，雙重防止大廳 5 分鐘閒置踢除
+    if ((farmCfg.preventIdleKick || farmRuntime.running) && nowWall - farmRuntime.lastIdleTouchAt >= 60000) {
+      farmRuntime.lastIdleTouchAt = nowWall;
+      try { bridge && typeof bridge.touchIdle === "function" && bridge.touchIdle(); } catch {}
+    }
     // Web Worker 心跳同步驅動定時搶王檢查，防止 Chrome 背景將 setTimeout 降頻錯過開王第一秒
-    if (farmCfg.bossSchedEnabled && farmRuntime.boss.nextPollDueAt > 0 && !farmRuntime.boss.checking && Date.now() >= farmRuntime.boss.nextPollDueAt) {
+    if (farmCfg.bossSchedEnabled && farmRuntime.boss.nextPollDueAt > 0 && !farmRuntime.boss.checking && nowWall >= farmRuntime.boss.nextPollDueAt) {
       if (farmRuntime.boss.pollTimer) {
         clearTimeout(farmRuntime.boss.pollTimer);
         farmRuntime.boss.pollTimer = 0;
       }
-      farmRuntime.boss.nextPollDueAt = Date.now() + 5000;
+      farmRuntime.boss.nextPollDueAt = nowWall + 5000;
       void pollBossScheduleNow(false);
     }
-    const bridge = globalThis.__RO_MOD_BRIDGE;
     const g = (bridge && typeof bridge.getGame === "function" ? bridge.getGame() : null) || activeGame;
     if (!g) return;
     // 打王陣亡若跳出卡普拉原地復活視窗，自動拒絕花點並走正常結算，讓免費自動重進接手
@@ -1444,7 +1453,8 @@
     if (g.state === "reveal" && farmCfg.skipDropReveal) {
       g.state = "playing";
     }
-    if (g.state !== "playing") return;
+    const isArenaLive = !!(g.wbRun && g.wbRun.arena && typeof g.wbRun.arena.update === "function");
+    if (g.state !== "playing" && !(isArenaLive && g.state === "levelup")) return;
     const now = performance.now();
     // 前景 requestAnimationFrame 正常運行時不插手，避免重複步進
     if (now - farmRuntime.lastRafAdvanceAt < 120) {
@@ -1457,7 +1467,9 @@
     const pace = g.script && g.script.worldRun ? 2 : (g.isStory ? 1 : (farmCfg.pace || 1));
     farmRuntime.inWorkerPump = true;
     try {
-      g.advance(dt, pace);
+      if (g.state === "playing") g.advance(dt, pace);
+      // 2.6.0 百人世界王多人同步（WebSocket 位置／傷害／存活心跳），背景掛機必須同步推進
+      if (isArenaLive) g.wbRun.arena.update(dt);
     } catch {} finally {
       farmRuntime.inWorkerPump = false;
     }
@@ -3503,6 +3515,7 @@
     shouldSkipDropReveal: () => !!(farmRuntime.running && farmCfg.skipDropReveal),
     onAutoFarmRunOver: (g, win, abandoned) => onAutoFarmRunOver(g, win, abandoned),
     isAutoFarmActive: () => !!farmRuntime.running,
+    shouldSkipIdleKick: () => !!(farmRuntime.running || farmCfg.preventIdleKick),
     isGamepadBlocked: () => isGamepadBlocked(),
     onDamageLog: (g, src, part, dmg, raw) => onDamageLog(g, src, part, dmg, raw),
     onBossDamage: (g, src, part, mainDmg, provDmg, bossType) => onBossDamage(g, src, part, mainDmg, provDmg, bossType),
@@ -6466,8 +6479,9 @@
 
       <div class="rm-group">
         <div class="rm-sec">背景防暫停與自動循環</div>
-        <label class="rm-chk"><input type="checkbox" data-farm-chk="bgWorker" ${farmCfg.bgWorker ? "checked" : ""}> Web Worker 背景持續步進（切換去剪片不暫停，回前景不重複加速）</label>
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="bgWorker" ${farmCfg.bgWorker ? "checked" : ""}> Web Worker 背景持續步進（切換去剪片不暫停，含百人世界王多人同步心跳）</label>
         <label class="rm-chk"><input type="checkbox" data-farm-chk="audioKeepAlive" ${farmCfg.audioKeepAlive ? "checked" : ""}> 靜音 WebAudio 防休眠保活（防止 Chrome/Edge 凍結背景分頁）</label>
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="preventIdleKick" ${farmCfg.preventIdleKick ? "checked" : ""}> 防大廳 5 分鐘閒置強制登出（中央大廳純等王待機／切去剪片也不會被踢回首頁）</label>
         <label class="rm-chk"><input type="checkbox" data-farm-chk="autoRestart" ${farmCfg.autoRestart ? "checked" : ""}> 結算完成後自動重開下一場</label>
         <label class="rm-chk"><input type="checkbox" data-farm-chk="restartOnDeath" ${farmCfg.restartOnDeath ? "checked" : ""}> 意外陣亡時也自動重開（取消則陣亡即停掛）</label>
         <div class="rm-row">
