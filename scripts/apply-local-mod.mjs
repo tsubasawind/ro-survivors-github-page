@@ -37,14 +37,14 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
-  // 2. 裝備掉寶倍率與卡片／寵物蛋掉率倍率
+  // 2. 裝備掉寶倍率與卡片／寵物蛋掉率倍率（同時相容 2.6.0 與 2.8.0 深淵湖大型遠征）
   results.push(
     applyReplace(
       out,
       "裝備掉寶倍率",
-      /const ([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)\[e\.def\.id\],([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)\(this\.difficulty\),/,
-      (_, o, dg, i, Dr) =>
-        `const ${o}=${dg}[e.def.id],__rmBase=${Dr}(this.difficulty),${i}=__rmBase*(globalThis.__RO_MOD?.get?.().gearDropMult??1),`
+      /const ([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)\[e\.def\.id\],([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)\(this\.difficulty\)(\*\(this\.raid\?\.loot\?\?1\))?,/,
+      (_, o, dg, i, Dr, raidLoot) =>
+        `const ${o}=${dg}[e.def.id],__rmBase=${Dr}(this.difficulty)${raidLoot || ""},${i}=__rmBase*(globalThis.__RO_MOD?.get?.().gearDropMult??1),`
     )
   );
   out = results.at(-1).code;
@@ -53,9 +53,9 @@ function patchMainBundle(code) {
     applyReplace(
       out,
       "卡片／寵物蛋掉率倍率",
-      /const ([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)\*\(this\.coop&&!e\.elite&&!e\.def\.boss\?1\/this\.coop\.partyScale\(\)\.count:1\),/,
-      (_, c) =>
-        `const ${c}=__rmBase*(globalThis.__RO_MOD?.get?.().cardDropMult??1)*(this.coop&&!e.elite&&!e.def.boss?1/this.coop.partyScale().count:1),`
+      /const ([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)\*((?:\(this\.coop&&!e\.elite&&!e\.def\.boss\?1\/this\.coop\.partyScale\(\)\.count:1\))|(?:\(!e\.elite&&!e\.def\.boss\?1\/\(\(this\.raid\?\.scale\?\?this\.coop\?\.partyScale\(\)\)\?\.count\?\?1\):1\))),/,
+      (_, c, _i, scaleExpr) =>
+        `const ${c}=__rmBase*(globalThis.__RO_MOD?.get?.().cardDropMult??1)*${scaleExpr},`
     )
   );
   out = results.at(-1).code;
@@ -265,14 +265,14 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
-  // 13. 戰鬥即時倍率：防禦倍率（hurtPlayer 承受傷害除以防禦倍率，最低扣 1；同時相容 2.4.0 與 2.5.0 愛麗絲卡係數）
+  // 13. 戰鬥即時倍率：防禦倍率（hurtPlayer 承受傷害除以防禦倍率，最低扣 1；相容 2.4～2.8 愛麗絲物傷減免與深淵湖魔傷減免）
   results.push(
     applyReplace(
       out,
       "即時金手指：防禦倍率",
-      /if \(s\) return Math\.round\(e \* taken\);([\s\S]{0,650}?)const mitigated = \(e - this\.stats\.armor - this\.buffValue\("armor"\)\) \* \(1 - ([a-zA-Z_$][\w$]*)\) \* \(1 - ([a-zA-Z_$][\w$]*)\(this\.stats\.def\)\);\s*return Math\.max\(1, Math\.round\(mitigated \* taken(\s*\*\s*[a-zA-Z_$][\w$]*)?\)\);/,
-      (_, mid, redVar, Jr, extraFactor) =>
-        `const __dm=Math.max(.1,globalThis.__RO_MOD?.get?.().defMult??1);if (s) return e<=0?0:Math.max(1,Math.round(e * taken / __dm));${mid}const mitigated = (e - this.stats.armor - this.buffValue("armor")) * (1 - ${redVar}) * (1 - ${Jr}(this.stats.def));return Math.max(1, Math.round(mitigated * taken${extraFactor || ""} / __dm));`
+      /if \(s\) return Math\.round\(e \* taken\);([\s\S]{0,650}?)const mitigated = \(e - this\.stats\.armor - this\.buffValue\("armor"\)\) \* \(1 - ([a-zA-Z_$][\w$]*)\) \* \(1 - ([a-zA-Z_$][\w$]*)\(this\.stats\.def\)\);(\s*const magicFactor = [^\n;]+;)?\s*return Math\.max\(1, Math\.round\(mitigated \* taken((?:\s*\*\s*[a-zA-Z_$][\w$]*)*)\)\);/,
+      (_, mid, redVar, Jr, magicDecl, extraFactors) =>
+        `const __dm=Math.max(.1,globalThis.__RO_MOD?.get?.().defMult??1);if (s) return e<=0?0:Math.max(1,Math.round(e * taken / __dm));${mid}const mitigated = (e - this.stats.armor - this.buffValue("armor")) * (1 - ${redVar}) * (1 - ${Jr}(this.stats.def));${magicDecl || ""}return Math.max(1, Math.round(mitigated * taken${extraFactors || ""} / __dm));`
     )
   );
   out = results.at(-1).code;
