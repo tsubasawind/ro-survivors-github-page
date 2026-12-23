@@ -1069,6 +1069,7 @@
     kiteRange: 170,
     pickupPriority: true,
     pickupGems: true,
+    prioritizeT3Objects: true,
     skipDropReveal: true,
     bgWorker: true,
     audioKeepAlive: true,
@@ -1100,6 +1101,7 @@
         kiteRange: Math.round(clampNum(raw.kiteRange, 80, 360, 170)),
         pickupPriority: raw.pickupPriority !== false,
         pickupGems: raw.pickupGems !== false,
+        prioritizeT3Objects: raw.prioritizeT3Objects !== false,
         skipDropReveal: raw.skipDropReveal !== false,
         bgWorker: raw.bgWorker !== false,
         audioKeepAlive: raw.audioKeepAlive !== false,
@@ -2390,8 +2392,35 @@
     const canAffordChest = (game.zeny || 0) >= chestCost;
 
     let wantTarget = null;
+    let usePathfinding = false;
 
-    // 1. 最高優先：撿取重要掉落物與開得起的寶箱
+    const T3_PRIORITY_LABELS = {
+      t3_caster: "薩滿施法者",
+      t3_totem: "薩滿圖騰",
+      kobold_banner: "部落旗幟",
+    };
+
+    // 0. 偵測全場高優先特殊目標（高難度修飾詞：薩滿施法者／薩滿圖騰／狗頭人旗幟）
+    let specialTarget = null;
+    if (farmCfg.prioritizeT3Objects && enemies.length) {
+      let bestSpecialScore = -1e12;
+      for (let i = 0; i < enemies.length; i++) {
+        const en = enemies[i];
+        if (!en || en.dead || en.removed || (en.hp !== undefined && en.hp <= 0)) continue;
+        const eid = en.def && en.def.id;
+        if (!eid || !T3_PRIORITY_LABELS[eid]) continue;
+        const d = Math.hypot(en.x - px, en.y - py);
+        // 施法者持續全圖丟技威脅最高，距離相近時優先清施法者，再拆圖騰／旗幟
+        const prioBonus = eid === "t3_caster" ? 220 : (eid === "t3_totem" ? 120 : 80);
+        const sc = prioBonus - d;
+        if (sc > bestSpecialScore) {
+          bestSpecialScore = sc;
+          specialTarget = { x: en.x, y: en.y, dist: d, id: eid, label: T3_PRIORITY_LABELS[eid] };
+        }
+      }
+    }
+
+    // 1. 優先撿取重要掉落物與開得起的寶箱（若場上有圖騰／施法者，只先撿 340px 內近處掉寶避免放著不拆）
     if (farmCfg.pickupPriority && pickups.length) {
       let hasLockedChest = false;
       if (!canAffordChest) {
@@ -2400,6 +2429,7 @@
           if (pk && !pk.dead && pk.kind === "chest") { hasLockedChest = true; break; }
         }
       }
+      const maxPickupDist = specialTarget ? 340 : 1400;
       let bestScore = -1e12;
       for (let i = 0; i < pickups.length; i++) {
         const pk = pickups[i];
@@ -2409,18 +2439,48 @@
         else if (pk.kind === "chest" && canAffordChest) basePrio = 4600;
         else if (pk.kind === "magnet") basePrio = 4200;
         else if (pk.kind === "meat" && lowHp) basePrio = 4400;
-        else if (pk.kind === "zeny" && hasLockedChest) basePrio = 2600;
+        else if (pk.kind === "zeny" && hasLockedChest && !specialTarget) basePrio = 2600;
         else continue;
         const dx = pk.x - px;
         const dy = pk.y - py;
         const dist = Math.hypot(dx, dy);
-        if (dist > 1400) continue;
+        if (dist > maxPickupDist) continue;
         const sc = basePrio - dist;
         if (sc > bestScore) {
           bestScore = sc;
           wantTarget = { x: pk.x, y: pk.y };
         }
       }
+    }
+
+    // 1.5. 優先奔赴並擊殺場上的薩滿施法者／薩滿圖騰／部落旗幟（支援長距離避牆尋路）
+    if (!wantTarget && specialTarget) {
+      farmRuntime.phaseNote = `優先清除：${specialTarget.label}（距 ${Math.round(specialTarget.dist)}）`;
+      if (farmCfg.moveMode === "kite") {
+        const targetRange = Math.min(farmCfg.kiteRange || 170, 165);
+        if (specialTarget.dist > targetRange + 22) {
+          wantTarget = { x: specialTarget.x, y: specialTarget.y };
+          usePathfinding = specialTarget.dist > 110;
+        } else if (specialTarget.dist < 68) {
+          const ang = Math.atan2(py - specialTarget.y, px - specialTarget.x);
+          wantTarget = { x: specialTarget.x + Math.cos(ang) * 95, y: specialTarget.y + Math.sin(ang) * 95 };
+        } else {
+          // 保持在施法者／圖騰穩定射程內小幅環繞，閃避腳下法陣同時穩定輸出
+          const ang = Math.atan2(py - specialTarget.y, px - specialTarget.x) + 0.45;
+          wantTarget = { x: specialTarget.x + Math.cos(ang) * targetRange, y: specialTarget.y + Math.sin(ang) * targetRange };
+        }
+      } else {
+        // chase 與 stand 均直接貼身清除，確保單體與近戰技能確實命中圖騰／施法者
+        if (specialTarget.dist > 44) {
+          wantTarget = { x: specialTarget.x, y: specialTarget.y };
+          usePathfinding = specialTarget.dist > 110;
+        } else {
+          const ang = Math.atan2(py - specialTarget.y, px - specialTarget.x) + 0.65;
+          wantTarget = { x: specialTarget.x + Math.cos(ang) * 36, y: specialTarget.y + Math.sin(ang) * 36 };
+        }
+      }
+    } else if (!specialTarget && farmRuntime.phase === "playing" && typeof farmRuntime.phaseNote === "string" && farmRuntime.phaseNote.startsWith("優先清除：")) {
+      farmRuntime.phaseNote = `掛機中 · 第 ${farmRuntime.runsDone + 1} 場`;
     }
 
     // 2. 無重要掉落物時，依走位模式尋怪或吸經驗球
@@ -2525,6 +2585,29 @@
         game.movePath = [{ x: st.tx, y: st.ty }];
         return;
       }
+    }
+
+    if (usePathfinding && game.walk) {
+      try {
+        let tx = wantTarget.x;
+        let ty = wantTarget.y;
+        if (typeof game.walk.nearestWalkable === "function") {
+          [tx, ty] = game.walk.nearestWalkable(tx, ty);
+        }
+        if (typeof game.walk.pathTo === "function") {
+          const p = game.walk.pathTo(px, py, tx, ty);
+          if (Array.isArray(p) && p.length) {
+            game.movePath = p;
+            return;
+          }
+        } else if (typeof game.walk.route === "function") {
+          const legs = game.walk.route(px, py, tx, ty);
+          if (legs && legs.length && Array.isArray(legs[0]) && legs[0].length) {
+            game.movePath = legs[0];
+            return;
+          }
+        }
+      } catch {}
     }
 
     game.movePath = [wantTarget];
@@ -5001,6 +5084,7 @@
         </div>
         ${farmCfg.moveMode === "kite" ? `<div class="rm-row"><span>風箏保持距離 (px)</span><input type="number" id="rm-farm-kite" min="80" max="360" step="10" value="${farmCfg.kiteRange}"></div>` : ""}
         <label class="rm-chk"><input type="checkbox" data-farm-chk="pickupPriority" ${farmCfg.pickupPriority ? "checked" : ""}> 優先自動撿取：寶箱（錢夠才撿）、裝備、卡片、寵物蛋、扭蛋、磁鐵、低血補肉</label>
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="prioritizeT3Objects" ${farmCfg.prioritizeT3Objects ? "checked" : ""}> 優先偵測並擊殺：薩滿圖騰、薩滿施法者（高難度修飾詞）與部落旗幟（自動避牆尋路清除）</label>
         <label class="rm-chk"><input type="checkbox" data-farm-chk="pickupGems" ${farmCfg.pickupGems ? "checked" : ""}> 空檔順路吸經驗球與金幣（加速升等與湊寶箱錢）</label>
         <label class="rm-chk"><input type="checkbox" data-farm-chk="skipDropReveal" ${farmCfg.skipDropReveal ? "checked" : ""}> 自動略過掉寶展示彈窗（裝備／卡片照常入袋，不中斷掛機）</label>
         <div class="rm-muted">掛機中隨時按 WASD / 方向鍵都可立即接管走位，放開按鍵後自動恢復 AI 尋怪。</div>
