@@ -1078,6 +1078,15 @@
     restartOnDeath: true,
     maxRuns: 0,
     restartDelaySec: 2.5,
+    bossSchedEnabled: false,
+    bossSchedMode: "interrupt",
+    bossTargetModes: "both",
+    bossTargetMvp: "all",
+    bossMvpPriority: true,
+    bossPickupRadius: 360,
+    bossReenterOnDeath: true,
+    bossMaxReentries: 3,
+    bossExitDelaySec: 5,
     gwAutoLock: true,
     gwHotkeys: true,
     gwAssistHud: true,
@@ -1095,6 +1104,8 @@
       const pace = raw.pace === 1 || raw.pace === 2 || raw.pace === 3 ? raw.pace : 3;
       const moveMode = raw.moveMode === "kite" || raw.moveMode === "stand" ? raw.moveMode : "chase";
       const gwMoveStyle = raw.gwMoveStyle === "melee" ? "melee" : "range";
+      const bossSchedMode = raw.bossSchedMode === "wait_only" ? "wait_only" : "interrupt";
+      const bossTargetModes = raw.bossTargetModes === "world" || raw.bossTargetModes === "dungeon" ? raw.bossTargetModes : "both";
       return {
         stageId: typeof raw.stageId === "string" ? raw.stageId : "",
         pace,
@@ -1110,6 +1121,15 @@
         restartOnDeath: raw.restartOnDeath !== false,
         maxRuns: Math.floor(clampNum(raw.maxRuns, 0, 9999, 0)),
         restartDelaySec: Number(clampNum(raw.restartDelaySec, 1, 30, 2.5).toFixed(1)),
+        bossSchedEnabled: !!raw.bossSchedEnabled,
+        bossSchedMode,
+        bossTargetModes,
+        bossTargetMvp: typeof raw.bossTargetMvp === "string" && raw.bossTargetMvp ? raw.bossTargetMvp : "all",
+        bossMvpPriority: raw.bossMvpPriority !== false,
+        bossPickupRadius: Math.round(clampNum(raw.bossPickupRadius, 150, 900, 360)),
+        bossReenterOnDeath: raw.bossReenterOnDeath !== false,
+        bossMaxReentries: Math.floor(clampNum(raw.bossMaxReentries, 1, 10, 3)),
+        bossExitDelaySec: Number(clampNum(raw.bossExitDelaySec, 3, 15, 5).toFixed(1)),
         gwAutoLock: raw.gwAutoLock !== false,
         gwHotkeys: raw.gwHotkeys !== false,
         gwAssistHud: raw.gwAssistHud !== false,
@@ -1161,7 +1181,94 @@
     audioCtx: null,
     audioOsc: null,
     audioGain: null,
+    boss: {
+      inBossRun: false,
+      activeMode: "",
+      activeEventId: "",
+      activeTitle: "",
+      reentries: 0,
+      bossRunsDone: 0,
+      completedEvents: new Set(),
+      interruptingForBoss: false,
+      pendingBossLaunch: null,
+      fallbackInterruptTimer: 0,
+      pollTimer: 0,
+      nextPollDueAt: 0,
+      checking: false,
+      lastViews: {},
+      nextMode: "",
+      nextTitle: "",
+      nextAt: 0,
+      statusText: "尚未查詢（啟動掛機或點「立即查詢」取得伺服器時間）",
+    },
   };
+
+  function getBossCatalog() {
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    const rawModes = (bridge && bridge.bossModes && typeof bridge.bossModes === "object")
+      ? bridge.bossModes
+      : {
+          world: { boss: "maya", path: "shared-boss", startMinute: 30, attack: 3 },
+          dungeon: { boss: "maya", path: "world-boss", startMinute: 0, attack: 1 },
+        };
+    const defaultStage = (bridge && bridge.worldBossStage) ? bridge.worldBossStage : "ant_nest";
+    const modes = [];
+    const mvpMap = new Map();
+    for (const key of Object.keys(rawModes)) {
+      const def = rawModes[key];
+      if (!def || typeof def !== "object") continue;
+      const bossId = String(def.boss || key);
+      let title = key === "world" ? "世界王" : (key === "dungeon" ? "副本王" : key);
+      let modeName = title;
+      try {
+        if (bridge && typeof bridge.bossTitle === "function") title = bridge.bossTitle(key) || title;
+        if (bridge && typeof bridge.bossModeName === "function") modeName = bridge.bossModeName(key) || modeName;
+      } catch {}
+      let bossName = bossId;
+      if (bossId === "maya") {
+        bossName = "蟻后 (Maya)";
+      } else if (bridge && bridge.monsters && bridge.monsters[bossId] && bridge.monsters[bossId].name) {
+        bossName = bridge.monsters[bossId].name;
+      } else if (title.includes("：")) {
+        bossName = title.split("：").slice(1).join("：").trim() || bossId;
+      } else if (title.includes(":")) {
+        bossName = title.split(":").slice(1).join(":").trim() || bossId;
+      }
+      const startMin = Number.isFinite(def.startMinute) ? def.startMinute : (key === "world" ? 30 : 0);
+      modes.push({
+        mode: key,
+        boss: bossId,
+        bossName,
+        modeName,
+        title,
+        startMinute: startMin,
+        stageId: def.stage || defaultStage,
+      });
+      if (!mvpMap.has(bossId)) {
+        mvpMap.set(bossId, { id: bossId, name: bossName });
+      }
+    }
+    return { modes, mvps: [...mvpMap.values()] };
+  }
+
+  function getSelectedBossModes() {
+    const { modes } = getBossCatalog();
+    return modes.filter((m) => {
+      if (farmCfg.bossTargetModes === "world" && m.mode !== "world") return false;
+      if (farmCfg.bossTargetModes === "dungeon" && m.mode !== "dungeon") return false;
+      if (farmCfg.bossTargetMvp && farmCfg.bossTargetMvp !== "all" && m.boss !== farmCfg.bossTargetMvp) return false;
+      return true;
+    });
+  }
+
+  function formatBossRemain(ms) {
+    if (!Number.isFinite(ms) || ms <= 0) return "即將開戰";
+    const sec = Math.ceil(ms / 1000);
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    return (h > 0 ? String(h).padStart(2, "0") + ":" : "") + String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+  }
 
   function getFarmStageEntries() {
     const bridge = globalThis.__RO_MOD_BRIDGE;
@@ -1204,15 +1311,19 @@
         levels: "成就刷怪推薦",
       });
     }
-    const wbId = bridge && bridge.worldBossStage ? bridge.worldBossStage : "ant_nest";
-    if (wbId && !seen.has(wbId)) {
-      seen.add(wbId);
+    const { modes: bossModes } = getBossCatalog();
+    for (const bm of bossModes) {
+      const optId = bm.mode === "world" ? "wb_world" : (bm.mode === "dungeon" ? "wb_dungeon" : ("wb_" + bm.mode));
+      if (seen.has(optId)) continue;
+      seen.add(optId);
+      const minStr = ":" + String(bm.startMinute).padStart(2, "0");
       list.push({
-        id: wbId,
+        id: optId,
         group: "worldboss",
-        name: "世界王：蟻穴 (蟻后 Maya)",
-        label: "[世界王·手動選取] 蟻穴（蟻后 Maya · 活動結束自動停掛）",
-        mvp: "Maya",
+        bossMode: bm.mode,
+        name: bm.title,
+        label: `[${bm.modeName}·每小時${minStr}] ${bm.title}（${bm.mode === "world" ? "百人同圖 / 攻擊3x" : "單人地圖 / 攻擊1x"}）`,
+        mvp: bm.bossName,
         levels: "固定標準難度 / 2x",
       });
     }
@@ -1222,7 +1333,16 @@
   function resolveFarmStageId(entries) {
     const list = entries || getFarmStageEntries();
     if (farmCfg.stageId && list.some((e) => e.id === farmCfg.stageId)) return farmCfg.stageId;
+    if (farmCfg.stageId === "ant_nest" && list.some((e) => e.id === "wb_dungeon")) return "wb_dungeon";
     const firstNormal = list.find((e) => e.group !== "worldboss") || list[0];
+    return firstNormal ? firstNormal.id : "";
+  }
+
+  function resolveNonBossStageId(entries) {
+    const list = entries || getFarmStageEntries();
+    const cur = list.find((e) => e.id === farmCfg.stageId && e.group !== "worldboss");
+    if (cur) return cur.id;
+    const firstNormal = list.find((e) => e.group !== "worldboss");
     return firstNormal ? firstNormal.id : "";
   }
 
@@ -1257,11 +1377,59 @@
     farmRuntime.audioGain = null;
   }
 
+  function clearBossSchedTimers() {
+    if (farmRuntime.boss.pollTimer) {
+      clearTimeout(farmRuntime.boss.pollTimer);
+      farmRuntime.boss.pollTimer = 0;
+    }
+    if (farmRuntime.boss.fallbackInterruptTimer) {
+      clearTimeout(farmRuntime.boss.fallbackInterruptTimer);
+      farmRuntime.boss.fallbackInterruptTimer = 0;
+    }
+    farmRuntime.boss.nextPollDueAt = 0;
+  }
+
+  function scheduleBossPoll(delayMs) {
+    if (farmRuntime.boss.pollTimer) {
+      clearTimeout(farmRuntime.boss.pollTimer);
+      farmRuntime.boss.pollTimer = 0;
+    }
+    if (!farmRuntime.running || !farmCfg.bossSchedEnabled) {
+      farmRuntime.boss.nextPollDueAt = 0;
+      return;
+    }
+    const safeDelay = Math.max(800, Math.min(30000, Math.round(delayMs || 10000)));
+    farmRuntime.boss.nextPollDueAt = Date.now() + safeDelay;
+    farmRuntime.boss.pollTimer = window.setTimeout(() => {
+      farmRuntime.boss.pollTimer = 0;
+      void pollBossScheduleNow(false);
+    }, safeDelay);
+  }
+
   function pumpBackgroundGameStep() {
-    if (!farmRuntime.running || !farmCfg.bgWorker) return;
+    if (!farmRuntime.running) return;
+    // Web Worker 心跳同步驅動定時搶王檢查，防止 Chrome 背景將 setTimeout 降頻錯過開王第一秒
+    if (farmCfg.bossSchedEnabled && farmRuntime.boss.nextPollDueAt > 0 && !farmRuntime.boss.checking && Date.now() >= farmRuntime.boss.nextPollDueAt) {
+      if (farmRuntime.boss.pollTimer) {
+        clearTimeout(farmRuntime.boss.pollTimer);
+        farmRuntime.boss.pollTimer = 0;
+      }
+      farmRuntime.boss.nextPollDueAt = Date.now() + 5000;
+      void pollBossScheduleNow(false);
+    }
     const bridge = globalThis.__RO_MOD_BRIDGE;
     const g = (bridge && typeof bridge.getGame === "function" ? bridge.getGame() : null) || activeGame;
     if (!g) return;
+    // 打王陣亡若跳出卡普拉原地復活視窗，自動拒絕花點並走正常結算，讓免費自動重進接手
+    if (farmRuntime.boss.inBossRun && g.state === "over" && g.wbRun && !g.wbRun.finalized) {
+      const revBtn = document.getElementById("btn-revive");
+      const endBtn = document.getElementById("btn-restart");
+      if (revBtn && endBtn && !endBtn.disabled) {
+        try { endBtn.click(); } catch {}
+        return;
+      }
+    }
+    if (!farmCfg.bgWorker) return;
     if (g.state === "reveal" && farmCfg.skipDropReveal) {
       g.state = "playing";
     }
@@ -1286,7 +1454,7 @@
 
   function startFarmWorker() {
     stopFarmWorker();
-    if (!farmCfg.bgWorker) return;
+    if (!farmCfg.bgWorker && !farmCfg.bossSchedEnabled) return;
     try {
       const src = "let id=setInterval(()=>postMessage(1),50);onmessage=e=>{if(e.data==='stop'){clearInterval(id);close();}};";
       const blob = new Blob([src], { type: "application/javascript" });
@@ -1320,6 +1488,18 @@
     }
   }
 
+  function getBossNextSummaryText() {
+    const b = farmRuntime.boss;
+    if (b.inBossRun) {
+      return `正在攻略：${b.activeTitle || (b.activeMode === "world" ? "世界王" : "副本王")}${b.reentries > 0 ? `（重進 ${b.reentries}/${farmCfg.bossMaxReentries}）` : ""}`;
+    }
+    if (b.nextAt > 0) {
+      const rem = b.nextAt - Date.now();
+      return `下次：${b.nextTitle || (b.nextMode === "world" ? "世界王" : "副本王")} · 倒數 ${formatBossRemain(rem)}`;
+    }
+    return b.statusText || "尚未查詢伺服器時間";
+  }
+
   function updateFarmLiveDom() {
     updateFabVisual();
     if (!panelEl || panelEl.hidden) return;
@@ -1330,9 +1510,13 @@
     const elRuns = panelEl.querySelector("#rm-farm-stat-runs");
     const elKills = panelEl.querySelector("#rm-farm-stat-kills");
     const elElapsed = panelEl.querySelector("#rm-farm-stat-elapsed");
+    const elBossNext = panelEl.querySelector("#rm-farm-boss-next");
+    const elBossRuns = panelEl.querySelector("#rm-farm-boss-runs");
     if (elState) elState.textContent = farmRuntime.phaseNote;
     if (elRuns) elRuns.textContent = farmCfg.maxRuns > 0 ? `${farmRuntime.runsDone} / ${farmCfg.maxRuns}` : `${farmRuntime.runsDone} 場`;
     if (elKills) elKills.textContent = `${farmRuntime.totalKills + farmRuntime.currentRunKills}`;
+    if (elBossNext) elBossNext.textContent = getBossNextSummaryText();
+    if (elBossRuns) elBossRuns.textContent = `${farmRuntime.boss.bossRunsDone} 場`;
     if (elElapsed) {
       if (farmRuntime.running && farmRuntime.startedAt > 0) {
         const sec = Math.max(0, Math.floor((Date.now() - farmRuntime.startedAt) / 1000));
@@ -1363,10 +1547,18 @@
       clearTimeout(farmRuntime.restartTimer);
       farmRuntime.restartTimer = 0;
     }
+    clearBossSchedTimers();
     farmRuntime.running = false;
     farmRuntime.phase = "idle";
     farmRuntime.phaseNote = reason || "已停止掛機";
     farmRuntime.currentRunKills = 0;
+    farmRuntime.boss.inBossRun = false;
+    farmRuntime.boss.activeMode = "";
+    farmRuntime.boss.activeEventId = "";
+    farmRuntime.boss.activeTitle = "";
+    farmRuntime.boss.reentries = 0;
+    farmRuntime.boss.interruptingForBoss = false;
+    farmRuntime.boss.pendingBossLaunch = null;
     stopFarmWorker();
     stopAudioKeepAlive();
     stopFarmUiTimer();
@@ -1375,6 +1567,229 @@
     if (g && g.movePath) g.movePath = null;
     updateFabVisual();
     if (panelEl && !panelEl.hidden) renderPanel();
+  }
+
+  async function launchBossRun(modeInfo, preView, preEndpoint, isReentry) {
+    if (!farmRuntime.running) return;
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    if (!bridge || typeof bridge.launchStage !== "function") {
+      stopAutoFarm("找不到遊戲啟動橋接，請確認遊戲已完全載入。");
+      return;
+    }
+    const mode = modeInfo.mode;
+    const title = modeInfo.title || (mode === "world" ? "世界王" : "副本王");
+    farmRuntime.boss.inBossRun = true;
+    farmRuntime.boss.activeMode = mode;
+    farmRuntime.boss.activeTitle = title;
+    farmRuntime.boss.activeEventId = (preView && preView.event && preView.event.id) || farmRuntime.boss.activeEventId || "";
+    farmRuntime.phase = "launching";
+    farmRuntime.phaseNote = isReentry
+      ? `重進 ${title}（第 ${farmRuntime.boss.reentries}/${farmCfg.bossMaxReentries} 次）…`
+      : `偵測到 ${title} 開放！正在搶房進場…`;
+    farmRuntime.currentRunKills = 0;
+    farmRuntime.stuck = { x: 0, y: 0, at: 0, detourUntil: 0, tx: 0, ty: 0 };
+    updateFarmLiveDom();
+    try {
+      const res = await bridge.launchStage(farmRuntime.charId, modeInfo.stageId || (bridge.worldBossStage || "ant_nest"), 2, {
+        bossMode: mode,
+        stageId: modeInfo.stageId || (bridge.worldBossStage || "ant_nest"),
+        view: preView || null,
+        endpoint: preEndpoint || null,
+      });
+      if (!farmRuntime.running) return;
+      if (!res || !res.ok) {
+        farmRuntime.boss.inBossRun = false;
+        if (res && res.reason === "wb_closed") {
+          const evId = (res.view && res.view.event && res.view.event.id) || farmRuntime.boss.activeEventId;
+          if (evId) farmRuntime.boss.completedEvents.add(mode + ":" + evId);
+          farmRuntime.boss.reentries = 0;
+          await resumePostBossFlow(`${title} 已結束或已被擊敗，返回待機排程。`);
+          return;
+        }
+        farmRuntime.boss.statusText = `${title} 進場連線異常，稍後自動重試`;
+        await resumePostBossFlow(`${title} 進場失敗，先返回原本掛機流程並繼續監控。`);
+        return;
+      }
+      const g = typeof bridge.getGame === "function" ? bridge.getGame() : activeGame;
+      if (g && g.wbRun && g.wbRun.eventId) {
+        farmRuntime.boss.activeEventId = g.wbRun.eventId;
+      }
+      farmRuntime.phase = "playing";
+      farmRuntime.phaseNote = isReentry
+        ? `攻略 ${title} 中（重進 ${farmRuntime.boss.reentries}/${farmCfg.bossMaxReentries}）`
+        : `攻略 ${title} 中（MVP 最優先）`;
+      const now = performance.now();
+      farmRuntime.lastRafAdvanceAt = now;
+      farmRuntime.lastWorkerPumpAt = now;
+      updateFarmLiveDom();
+    } catch (err) {
+      farmRuntime.boss.inBossRun = false;
+      farmRuntime.boss.statusText = `進場例外：${err && err.message ? err.message : String(err)}`;
+      await resumePostBossFlow(`${title} 進場發生例外，已切回待機排程。`);
+    }
+  }
+
+  async function resumePostBossFlow(note) {
+    if (!farmRuntime.running) return;
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    farmRuntime.boss.inBossRun = false;
+    farmRuntime.boss.activeMode = "";
+    farmRuntime.boss.activeEventId = "";
+    farmRuntime.boss.activeTitle = "";
+    farmRuntime.boss.reentries = 0;
+    if (farmCfg.bossSchedEnabled && farmCfg.bossSchedMode === "wait_only") {
+      try { bridge && typeof bridge.returnToLobby === "function" && bridge.returnToLobby(farmRuntime.charId); } catch {}
+      farmRuntime.phase = "boss_wait";
+      farmRuntime.phaseNote = note || "純等王待機中（依伺服器時間自動搶房）";
+      updateFarmLiveDom();
+      scheduleBossPoll(3000);
+      return;
+    }
+    if (farmCfg.maxRuns > 0 && farmRuntime.runsDone >= farmCfg.maxRuns) {
+      stopAutoFarm(`已完成預定 ${farmRuntime.runsDone} 場一般掛機（含打王 ${farmRuntime.boss.bossRunsDone} 場）。`);
+      return;
+    }
+    farmRuntime.phase = "waiting";
+    farmRuntime.phaseNote = note || "打王完成，切回一般副本繼續掛機…";
+    updateFarmLiveDom();
+    scheduleBossPoll(5000);
+    await launchNextFarmRun();
+  }
+
+  async function triggerBossEntry(modeInfo, view, endpoint) {
+    if (!farmRuntime.running || farmRuntime.boss.inBossRun || farmRuntime.boss.interruptingForBoss) return;
+    clearBossSchedTimers();
+    if (farmRuntime.restartTimer) {
+      clearTimeout(farmRuntime.restartTimer);
+      farmRuntime.restartTimer = 0;
+    }
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    const curGame = (bridge && typeof bridge.getGame === "function" ? bridge.getGame() : null) || activeGame;
+    const inNormalRun = !!(curGame && curGame.state !== "over" && !curGame.wbRun && !curGame.guildWar);
+    if (inNormalRun && bridge && typeof bridge.abandonCurrentRun === "function") {
+      farmRuntime.boss.interruptingForBoss = true;
+      farmRuntime.boss.pendingBossLaunch = { modeInfo, view, endpoint };
+      farmRuntime.phase = "boss_switch";
+      farmRuntime.phaseNote = `${modeInfo.title} 已開放！正在結算保存一般副本戰利品並搶房…`;
+      updateFarmLiveDom();
+      const ok = bridge.abandonCurrentRun();
+      if (ok) {
+        farmRuntime.boss.fallbackInterruptTimer = window.setTimeout(() => {
+          farmRuntime.boss.fallbackInterruptTimer = 0;
+          if (!farmRuntime.running || !farmRuntime.boss.interruptingForBoss) return;
+          const pending = farmRuntime.boss.pendingBossLaunch;
+          farmRuntime.boss.interruptingForBoss = false;
+          farmRuntime.boss.pendingBossLaunch = null;
+          if (pending) void launchBossRun(pending.modeInfo, pending.view, pending.endpoint, false);
+        }, 2000);
+        return;
+      }
+      farmRuntime.boss.interruptingForBoss = false;
+      farmRuntime.boss.pendingBossLaunch = null;
+    }
+    await launchBossRun(modeInfo, view, endpoint, false);
+  }
+
+  async function pollBossScheduleNow(manualCheck) {
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    if (!bridge || typeof bridge.queryBossMode !== "function") {
+      farmRuntime.boss.statusText = "遊戲尚未載入完成，無法查詢伺服器狀態。";
+      updateFarmLiveDom();
+      return;
+    }
+    if (farmRuntime.boss.checking) return;
+    const targets = getSelectedBossModes();
+    if (!targets.length) {
+      farmRuntime.boss.nextAt = 0;
+      farmRuntime.boss.statusText = "目前篩選條件未對應任何王場模式。";
+      updateFarmLiveDom();
+      return;
+    }
+    farmRuntime.boss.checking = true;
+    try {
+      const charId = farmRuntime.charId || selectedCharId || loggedInCharId || "";
+      let bestLive = null;
+      let soonestNext = null;
+      let retryWaitMs = 0;
+      const summaryParts = [];
+      for (const m of targets) {
+        const res = await bridge.queryBossMode(m.mode, charId);
+        const nowLocal = Date.now();
+        farmRuntime.boss.lastViews[m.mode] = { ...res, fetchedAt: nowLocal };
+        const view = res && res.view;
+        if (!res || !res.ok || !view) {
+          if (view && view.error === "rate") {
+            retryWaitMs = Math.max(retryWaitMs, (Number(view.retryAfter) || 4) * 1000);
+            summaryParts.push(`${m.modeName}:限流重試`);
+          } else {
+            summaryParts.push(`${m.modeName}:無法連線`);
+          }
+          continue;
+        }
+        const availState = res.avail && res.avail.state;
+        const evId = view.event && view.event.id ? String(view.event.id) : "";
+        const evKey = evId ? (m.mode + ":" + evId) : "";
+        const isLive = availState === "live" || (!!view.active && !!view.event && !view.event.result && view.event.endsAt > view.now);
+        if (isLive) {
+          const alreadyDone = evKey && farmRuntime.boss.completedEvents.has(evKey);
+          summaryParts.push(`${m.title}:${alreadyDone ? "本場已打完" : "開放中!"}`);
+          if (!alreadyDone && !bestLive) {
+            bestLive = { modeInfo: m, view, endpoint: res.endpoint };
+          }
+        } else if (view.disabled) {
+          summaryParts.push(`${m.modeName}:未開放`);
+        } else if (Number.isFinite(view.next) && Number.isFinite(view.now)) {
+          const remMs = Math.max(0, view.next - view.now);
+          const localAt = nowLocal + remMs;
+          summaryParts.push(`${m.modeName}:${formatBossRemain(remMs)}`);
+          if (!soonestNext || localAt < soonestNext.localAt) {
+            soonestNext = { modeInfo: m, localAt, remMs };
+          }
+        } else {
+          summaryParts.push(`${m.modeName}:等待排程`);
+        }
+      }
+
+      if (bestLive) {
+        farmRuntime.boss.nextAt = 0;
+        farmRuntime.boss.nextMode = bestLive.modeInfo.mode;
+        farmRuntime.boss.nextTitle = bestLive.modeInfo.title;
+        farmRuntime.boss.statusText = `${bestLive.modeInfo.title} 開放中！`;
+        updateFarmLiveDom();
+        if (!manualCheck && farmRuntime.running && farmCfg.bossSchedEnabled && !farmRuntime.boss.inBossRun && !farmRuntime.boss.interruptingForBoss) {
+          await triggerBossEntry(bestLive.modeInfo, bestLive.view, bestLive.endpoint);
+          return;
+        }
+      } else if (soonestNext) {
+        farmRuntime.boss.nextAt = soonestNext.localAt;
+        farmRuntime.boss.nextMode = soonestNext.modeInfo.mode;
+        farmRuntime.boss.nextTitle = soonestNext.modeInfo.title;
+        farmRuntime.boss.statusText = summaryParts.join(" · ");
+        if (farmRuntime.running && farmRuntime.phase === "boss_wait") {
+          farmRuntime.phaseNote = `等王中 · ${soonestNext.modeInfo.title} 倒數 ${formatBossRemain(soonestNext.remMs)}`;
+        }
+      } else {
+        farmRuntime.boss.nextAt = 0;
+        farmRuntime.boss.statusText = summaryParts.join(" · ") || "查無進行中或預定中的活動";
+      }
+      updateFarmLiveDom();
+
+      if (!manualCheck && farmRuntime.running && farmCfg.bossSchedEnabled && !farmRuntime.boss.inBossRun) {
+        let nextDelay = 15000;
+        if (retryWaitMs > 0) {
+          nextDelay = retryWaitMs + 500;
+        } else if (soonestNext) {
+          const rem = soonestNext.localAt - Date.now();
+          if (rem <= 3500) nextDelay = 850;
+          else if (rem <= 18000) nextDelay = 1300;
+          else if (rem <= 90000) nextDelay = 5000;
+          else nextDelay = 15000;
+        }
+        scheduleBossPoll(nextDelay);
+      }
+    } finally {
+      farmRuntime.boss.checking = false;
+    }
   }
 
   async function launchNextFarmRun() {
@@ -1390,11 +1805,22 @@
     farmRuntime.stuck = { x: 0, y: 0, at: 0, detourUntil: 0, tx: 0, ty: 0 };
     updateFarmLiveDom();
     try {
-      const res = await bridge.launchStage(farmRuntime.charId, farmRuntime.stageId, farmCfg.pace);
+      const stageToRun = farmRuntime.stageId;
+      const isManualBoss = stageToRun === "wb_world" || stageToRun === "wb_dungeon" || stageToRun === (bridge.worldBossStage || "ant_nest");
+      const launchOpts = isManualBoss
+        ? { bossMode: stageToRun === "wb_world" ? "world" : "dungeon", stageId: bridge.worldBossStage || "ant_nest" }
+        : null;
+      if (isManualBoss) {
+        farmRuntime.boss.inBossRun = true;
+        farmRuntime.boss.activeMode = launchOpts.bossMode;
+        farmRuntime.boss.activeTitle = launchOpts.bossMode === "world" ? "世界王" : "副本王";
+      }
+      const res = await bridge.launchStage(farmRuntime.charId, stageToRun, farmCfg.pace, launchOpts);
       if (!farmRuntime.running) return;
       if (!res || !res.ok) {
+        if (isManualBoss) farmRuntime.boss.inBossRun = false;
         if (res && res.reason === "wb_closed") {
-          stopAutoFarm("世界王活動未開放或已被擊敗，已自動停止掛機。");
+          stopAutoFarm("世界王／副本王活動目前未開放或已被擊敗，已自動停止掛機（若要自動等開王請開啟上方「定時自動搶房」）。");
         } else if (res && res.reason === "wb_error") {
           stopAutoFarm("世界王伺服器連線失敗，已停止掛機。");
         } else if (res && res.reason === "no_char") {
@@ -1405,7 +1831,9 @@
         return;
       }
       farmRuntime.phase = "playing";
-      farmRuntime.phaseNote = `掛機中 · 第 ${farmRuntime.runsDone + 1} 場`;
+      farmRuntime.phaseNote = isManualBoss
+        ? `攻略 ${farmRuntime.boss.activeTitle} 中（MVP 最優先）`
+        : `掛機中 · 第 ${farmRuntime.runsDone + 1} 場${farmCfg.bossSchedEnabled ? "（背景監控開王）" : ""}`;
       const now = performance.now();
       farmRuntime.lastRafAdvanceAt = now;
       farmRuntime.lastWorkerPumpAt = now;
@@ -1429,16 +1857,19 @@
       return;
     }
     const entries = getFarmStageEntries();
-    const targetStageId = resolveFarmStageId(entries);
-    if (!targetStageId) {
+    const isWaitOnlyBoss = farmCfg.bossSchedEnabled && farmCfg.bossSchedMode === "wait_only";
+    const isInterruptBoss = farmCfg.bossSchedEnabled && farmCfg.bossSchedMode === "interrupt";
+    const targetStageId = isInterruptBoss ? (resolveNonBossStageId(entries) || resolveFarmStageId(entries)) : resolveFarmStageId(entries);
+    if (!isWaitOnlyBoss && !targetStageId) {
       setStatus("尚未讀到副本清單，請先進入遊戲主選單或大廳。");
       return;
     }
-    saveFarmCfg({ stageId: targetStageId });
+    if (targetStageId) saveFarmCfg({ stageId: targetStageId });
     if (farmRuntime.restartTimer) {
       clearTimeout(farmRuntime.restartTimer);
       farmRuntime.restartTimer = 0;
     }
+    clearBossSchedTimers();
     farmRuntime.running = true;
     farmRuntime.charId = ch.id;
     farmRuntime.stageId = targetStageId;
@@ -1446,6 +1877,13 @@
     farmRuntime.totalKills = 0;
     farmRuntime.currentRunKills = 0;
     farmRuntime.startedAt = Date.now();
+    farmRuntime.boss.inBossRun = false;
+    farmRuntime.boss.activeMode = "";
+    farmRuntime.boss.activeEventId = "";
+    farmRuntime.boss.activeTitle = "";
+    farmRuntime.boss.reentries = 0;
+    farmRuntime.boss.interruptingForBoss = false;
+    farmRuntime.boss.pendingBossLaunch = null;
     const nowStart = performance.now();
     farmRuntime.lastRafAdvanceAt = nowStart;
     farmRuntime.lastWorkerPumpAt = nowStart;
@@ -1456,38 +1894,176 @@
     startFarmWorker();
     startFarmUiTimer();
 
+    // 模式 A：純等王模式（大廳待機，立即查一次伺服器，若現在就開王馬上衝進去打）
+    if (isWaitOnlyBoss) {
+      const curGame = typeof bridge.getGame === "function" ? bridge.getGame() : activeGame;
+      if (curGame && curGame.state === "playing" && curGame.wbRun && (!runChar || runChar.id === ch.id)) {
+        farmRuntime.boss.inBossRun = true;
+        farmRuntime.boss.activeMode = curGame.wbRun.mode || "dungeon";
+        farmRuntime.boss.activeEventId = curGame.wbRun.eventId || "";
+        farmRuntime.boss.activeTitle = typeof bridge.bossTitle === "function" ? bridge.bossTitle(farmRuntime.boss.activeMode) : "世界王";
+        farmRuntime.phase = "playing";
+        farmRuntime.phaseNote = `攻略 ${farmRuntime.boss.activeTitle} 中（原地接管）`;
+        renderPanel();
+        return;
+      }
+      farmRuntime.phase = "boss_wait";
+      farmRuntime.phaseNote = "純等王待機中 · 正在同步伺服器時間…";
+      renderPanel();
+      await pollBossScheduleNow(false);
+      if (panelEl && !panelEl.hidden) renderPanel();
+      return;
+    }
+
+    // 模式 B（插播打王）或一般掛機：若開啟排程，啟動後先背景查一次（若剛好現在開王會立刻搶房）
     const curGame = typeof bridge.getGame === "function" ? bridge.getGame() : activeGame;
+    if (curGame && curGame.state === "playing" && curGame.wbRun && farmCfg.bossSchedEnabled && (!runChar || runChar.id === ch.id)) {
+      farmRuntime.boss.inBossRun = true;
+      farmRuntime.boss.activeMode = curGame.wbRun.mode || "dungeon";
+      farmRuntime.boss.activeEventId = curGame.wbRun.eventId || "";
+      farmRuntime.boss.activeTitle = typeof bridge.bossTitle === "function" ? bridge.bossTitle(farmRuntime.boss.activeMode) : "世界王";
+      farmRuntime.phase = "playing";
+      farmRuntime.phaseNote = `攻略 ${farmRuntime.boss.activeTitle} 中（原地接管）`;
+      renderPanel();
+      return;
+    }
     if (curGame && curGame.state === "playing" && curGame.stageId === targetStageId && (!runChar || runChar.id === ch.id)) {
       if (!curGame.script?.worldRun && !curGame.isStory) {
         try { bridge.setPace(farmCfg.pace); } catch {}
       }
       farmRuntime.phase = "playing";
-      farmRuntime.phaseNote = "掛機中 · 第 1 場（原地接管）";
+      farmRuntime.phaseNote = `掛機中 · 第 1 場（原地接管${farmCfg.bossSchedEnabled ? " · 背景監控開王" : ""}）`;
       renderPanel();
+      if (farmCfg.bossSchedEnabled) scheduleBossPoll(1200);
       return;
     }
     farmRuntime.phase = "launching";
     farmRuntime.phaseNote = "正在啟動副本…";
     renderPanel();
+    if (farmCfg.bossSchedEnabled) {
+      // 先看現在是不是剛好已經開王，若開王就不必先進一般副本再秒退
+      await pollBossScheduleNow(false);
+      if (!farmRuntime.running || farmRuntime.boss.inBossRun || farmRuntime.boss.interruptingForBoss) {
+        if (panelEl && !panelEl.hidden) renderPanel();
+        return;
+      }
+    }
     await launchNextFarmRun();
+    if (farmCfg.bossSchedEnabled && farmRuntime.running && !farmRuntime.boss.inBossRun) {
+      scheduleBossPoll(5000);
+    }
     if (panelEl && !panelEl.hidden) renderPanel();
   }
 
   function onAutoFarmRunOver(game, win, abandoned) {
     try { recordCombatReport(game, win, abandoned); } catch {}
     if (!farmRuntime.running) return;
+
+    // 1. 排程器為了搶王主動中斷一般副本（裝備卡片已由原版 Pc 寫入存檔）
+    if (farmRuntime.boss.interruptingForBoss) {
+      if (farmRuntime.boss.fallbackInterruptTimer) {
+        clearTimeout(farmRuntime.boss.fallbackInterruptTimer);
+        farmRuntime.boss.fallbackInterruptTimer = 0;
+      }
+      const pending = farmRuntime.boss.pendingBossLaunch;
+      farmRuntime.boss.interruptingForBoss = false;
+      farmRuntime.boss.pendingBossLaunch = null;
+      farmRuntime.totalKills += Number(game && game.kills) || 0;
+      farmRuntime.currentRunKills = 0;
+      if (pending) {
+        farmRuntime.phase = "launching";
+        farmRuntime.phaseNote = `一般副本戰利品已保存，馬上搶進 ${pending.modeInfo.title}…`;
+        updateFarmLiveDom();
+        if (farmRuntime.restartTimer) clearTimeout(farmRuntime.restartTimer);
+        farmRuntime.restartTimer = window.setTimeout(() => {
+          farmRuntime.restartTimer = 0;
+          void launchBossRun(pending.modeInfo, pending.view, pending.endpoint, false);
+        }, 450);
+        return;
+      }
+    }
+
     if (abandoned) {
       stopAutoFarm("偵測到手動放棄，已自動停止掛機。");
       return;
     }
-    farmRuntime.runsDone += 1;
+
     farmRuntime.totalKills += Number(game && game.kills) || 0;
     farmRuntime.currentRunKills = 0;
 
-    if (game && game.wbRun && (game.wbRun.ended === "defeated" || game.wbRun.ended === "escaped")) {
-      stopAutoFarm(game.wbRun.ended === "defeated" ? "世界王已被擊敗，已自動停止掛機。" : "世界王活動時間結束，已自動停止掛機。");
+    // 2. 世界王／副本王結算處理（支援陣亡自動重進 ＋ 安全領獎緩衝退出）
+    const wbRun = game && game.wbRun;
+    if (wbRun) {
+      const mode = wbRun.mode || farmRuntime.boss.activeMode || "dungeon";
+      const title = farmRuntime.boss.activeTitle || (mode === "world" ? "世界王" : "副本王");
+      const evId = wbRun.eventId || farmRuntime.boss.activeEventId || "";
+      const evKey = evId ? (mode + ":" + evId) : "";
+      const ended = wbRun.ended || wbRun.over() || (win ? "defeated" : "dead");
+      const isEventDone = ended === "defeated" || ended === "escaped" || !!wbRun.over() || !!(wbRun.state && wbRun.state.event && wbRun.state.event.cancelled);
+
+      // 未開啟排程且手動單打王：維持原有規則（若王未倒且勾選陣亡重進也可重進，打完即停）
+      if (!isEventDone && farmCfg.bossReenterOnDeath && farmRuntime.boss.reentries < farmCfg.bossMaxReentries) {
+        farmRuntime.boss.reentries += 1;
+        const retryNum = farmRuntime.boss.reentries;
+        const waitMs = 3000;
+        farmRuntime.phase = "waiting";
+        farmRuntime.phaseNote = `${title} 尚未倒下（${ended === "time" ? "本場時間到" : "意外陣亡"}），3 秒後自動重進續打（${retryNum}/${farmCfg.bossMaxReentries}）…`;
+        updateFarmLiveDom();
+        if (farmRuntime.restartTimer) clearTimeout(farmRuntime.restartTimer);
+        farmRuntime.restartTimer = window.setTimeout(async () => {
+          farmRuntime.restartTimer = 0;
+          if (!farmRuntime.running) return;
+          try { if (wbRun.saving) await wbRun.saving; } catch {}
+          if (!farmRuntime.running) return;
+          const bridge = globalThis.__RO_MOD_BRIDGE;
+          const { modes } = getBossCatalog();
+          const modeInfo = modes.find((m) => m.mode === mode) || { mode, title, stageId: (bridge && bridge.worldBossStage) || "ant_nest" };
+          // 重新問一次伺服器確認王還沒死再重進
+          if (bridge && typeof bridge.queryBossMode === "function") {
+            const q = await bridge.queryBossMode(mode, farmRuntime.charId);
+            if (!farmRuntime.running) return;
+            const liveNow = q && q.ok && q.view && q.view.active && q.view.event && !q.view.event.result && q.view.event.endsAt > q.view.now;
+            if (liveNow && (!evId || q.view.event.id === evId)) {
+              await launchBossRun(modeInfo, q.view, q.endpoint, true);
+              return;
+            }
+          }
+          if (evKey) farmRuntime.boss.completedEvents.add(evKey);
+          farmRuntime.boss.bossRunsDone += 1;
+          if (farmCfg.bossSchedEnabled) {
+            await resumePostBossFlow(`${title} 已被全服擊敗或結束，返回排程。`);
+          } else {
+            stopAutoFarm(`${title} 已結束，已自動停止掛機。`);
+          }
+        }, waitMs);
+        return;
+      }
+
+      // 活動已結束或達重進上限：等 saveMayaRewards 完全寫檔＋安全緩衝秒數再退出
+      if (evKey) farmRuntime.boss.completedEvents.add(evKey);
+      farmRuntime.boss.bossRunsDone += 1;
+      const exitMs = Math.round(clampNum(farmCfg.bossExitDelaySec, 3, 15, 5) * 1000);
+      const reasonStr = ended === "defeated" ? "全服擊敗！已安全領獎" : (ended === "escaped" ? "活動時間結束" : "達本場重進上限");
+      if (!farmCfg.bossSchedEnabled) {
+        stopAutoFarm(`${title} ${reasonStr}，已自動停止掛機。`);
+        return;
+      }
+      farmRuntime.phase = "boss_settle";
+      farmRuntime.phaseNote = `${title} ${reasonStr}，等待 ${(exitMs / 1000).toFixed(0)} 秒確認獎勵入庫後離開…`;
+      updateFarmLiveDom();
+      if (farmRuntime.restartTimer) clearTimeout(farmRuntime.restartTimer);
+      farmRuntime.restartTimer = window.setTimeout(async () => {
+        farmRuntime.restartTimer = 0;
+        if (!farmRuntime.running) return;
+        try { if (wbRun.saving) await wbRun.saving; } catch {}
+        if (!farmRuntime.running) return;
+        await resumePostBossFlow(`${title} 結算完成，回到${farmCfg.bossSchedMode === "wait_only" ? "大廳繼續等下一輪王" : "一般副本繼續掛機"}。`);
+      }, exitMs);
       return;
     }
+
+    // 3. 一般副本結算處理（保留既有全部規則）
+    farmRuntime.runsDone += 1;
     if (!win && !farmCfg.restartOnDeath) {
       stopAutoFarm(`第 ${farmRuntime.runsDone} 場陣亡，依設定停止掛機。`);
       return;
@@ -2476,15 +3052,31 @@
     let wantTarget = null;
     let wantPickup = null;
 
+    const isBossFight = !!(game.wbRun || (farmRuntime.running && farmRuntime.boss && farmRuntime.boss.inBossRun));
+    let mvpTarget = null;
+    if (isBossFight && farmCfg.bossMvpPriority && enemies.length) {
+      let bestMvpD = Infinity;
+      for (let i = 0; i < enemies.length; i++) {
+        const en = enemies[i];
+        if (!en || en.dead || en.removed || (en.hp !== undefined && en.hp <= 0)) continue;
+        if (!en.def || en.def.boss !== "mvp") continue;
+        const d = Math.hypot(en.x - px, en.y - py);
+        if (d < bestMvpD) {
+          bestMvpD = d;
+          mvpTarget = { x: en.x, y: en.y, dist: d, name: en.def.name || "MVP" };
+        }
+      }
+    }
+
     const T3_PRIORITY_LABELS = {
       t3_caster: "薩滿施法者",
       t3_totem: "薩滿圖騰",
       kobold_banner: "部落旗幟",
     };
 
-    // 0. 偵測全場高優先特殊目標（高難度修飾詞：薩滿施法者／薩滿圖騰／狗頭人旗幟）
+    // 0. 偵測全場高優先特殊目標（高難度修飾詞：薩滿施法者／薩滿圖騰／狗頭人旗幟；打王優先 MVP 時不干擾）
     let specialTarget = null;
-    if (farmCfg.prioritizeT3Objects && enemies.length) {
+    if (!mvpTarget && farmCfg.prioritizeT3Objects && enemies.length) {
       let bestSpecialScore = -1e12;
       for (let i = 0; i < enemies.length; i++) {
         const en = enemies[i];
@@ -2501,7 +3093,7 @@
       }
     }
 
-    // 1. 優先撿取重要掉落物與開得起的寶箱（略過已知不可達黑名單，且隔牆物件降權）
+    // 1. 優先撿取重要掉落物與開得起的寶箱（打王時依 bossPickupRadius 收窄半徑避免跑太遠掉 DPS）
     if (farmCfg.pickupPriority && pickups.length) {
       let hasLockedChest = false;
       if (!canAffordChest) {
@@ -2510,7 +3102,8 @@
           if (pk && !pk.dead && pk.kind === "chest" && !isFarmPickupSkipped(pk, now)) { hasLockedChest = true; break; }
         }
       }
-      const maxPickupDist = specialTarget ? 340 : 1400;
+      const bossPickR = clampNum(farmCfg.bossPickupRadius, 150, 900, 360);
+      const maxPickupDist = mvpTarget ? bossPickR : (specialTarget ? 340 : 1400);
       let bestScore = -1e12;
       for (let i = 0; i < pickups.length; i++) {
         const pk = pickups[i];
@@ -2520,7 +3113,7 @@
         else if (pk.kind === "chest" && canAffordChest) basePrio = 4600;
         else if (pk.kind === "magnet") basePrio = 4200;
         else if (pk.kind === "meat" && lowHp) basePrio = 4400;
-        else if (pk.kind === "zeny" && hasLockedChest && !specialTarget) basePrio = 2600;
+        else if (pk.kind === "zeny" && hasLockedChest && !specialTarget && !mvpTarget) basePrio = 2600;
         else continue;
         const dx = pk.x - px;
         const dy = pk.y - py;
@@ -2566,7 +3159,7 @@
     }
 
     // 2. 無重要掉落物時，依走位模式尋怪或吸經驗球（隔牆經驗球降權並套用黑名單）
-    const pickBestGem = (maxD) => {
+    const pickBestGem = (maxD, anchorX, anchorY, maxFromAnchor) => {
       if (!farmCfg.pickupGems || !pickups.length) return null;
       let bestGem = null;
       let bestScore = maxD;
@@ -2575,11 +3168,44 @@
         if (!pk || pk.dead || !isGemLike(pk.kind) || isFarmPickupSkipped(pk, now)) continue;
         const d = Math.hypot(pk.x - px, pk.y - py);
         if (d <= 14 || d >= maxD) continue;
+        if (maxFromAnchor > 0 && Math.hypot(pk.x - anchorX, pk.y - anchorY) > maxFromAnchor) continue;
         const effD = hasLineClear && !walk.lineClear(px, py, pk.x, pk.y) ? d + 280 : d;
         if (effD < bestScore) { bestScore = effD; bestGem = pk; }
       }
       return bestGem;
     };
+
+    // 2A. 打王專屬：MVP 絕對最優先鎖定，維持最佳輸出距離且不為遠處小怪跑開
+    if (!wantTarget && mvpTarget) {
+      const kiteR = farmCfg.kiteRange || 170;
+      if (farmCfg.moveMode === "stand") {
+        const g = pickBestGem(160, mvpTarget.x, mvpTarget.y, 260);
+        if (g) { wantTarget = { x: g.x, y: g.y }; wantPickup = g; }
+      } else if (farmCfg.moveMode === "kite") {
+        if (mvpTarget.dist > kiteR * 1.2) {
+          wantTarget = { x: mvpTarget.x, y: mvpTarget.y };
+        } else if (mvpTarget.dist < Math.max(76, kiteR * 0.68)) {
+          const ang = Math.atan2(py - mvpTarget.y, px - mvpTarget.x);
+          wantTarget = { x: mvpTarget.x + Math.cos(ang) * kiteR, y: mvpTarget.y + Math.sin(ang) * kiteR };
+        } else {
+          const g = pickBestGem(240, mvpTarget.x, mvpTarget.y, kiteR * 1.35);
+          if (g) {
+            wantTarget = { x: g.x, y: g.y };
+            wantPickup = g;
+          } else {
+            const ang = Math.atan2(py - mvpTarget.y, px - mvpTarget.x) + 0.38;
+            wantTarget = { x: mvpTarget.x + Math.cos(ang) * kiteR, y: mvpTarget.y + Math.sin(ang) * kiteR };
+          }
+        }
+      } else {
+        if (mvpTarget.dist > 58) {
+          wantTarget = { x: mvpTarget.x, y: mvpTarget.y };
+        } else {
+          const ang = Math.atan2(py - mvpTarget.y, px - mvpTarget.x) + 0.58;
+          wantTarget = { x: mvpTarget.x + Math.cos(ang) * 46, y: mvpTarget.y + Math.sin(ang) * 46 };
+        }
+      }
+    }
 
     if (!wantTarget) {
       let nearest = null;
@@ -5609,6 +6235,10 @@
     const curStage = entries.find((e) => e.id === selStageId);
     const plan = getCharAutoPlan(ch);
     const missingAuto = !plan.enabled || !plan.chestEnabled;
+    const bossCatalog = getBossCatalog();
+    const startBtnLabel = farmCfg.bossSchedEnabled
+      ? (farmCfg.bossSchedMode === "wait_only" ? "開始定時等王掛機（大廳待機）" : "開始掛機（平時刷本＋到點自動搶王）")
+      : "開始自動掛機";
 
     const normalList = entries.filter((e) => e.group === "normal");
     const seasonList = entries.filter((e) => e.group === "season");
@@ -5636,7 +6266,8 @@
           <span class="rm-tag ${farmRuntime.running ? "inf" : ""}" id="rm-farm-stat-phase">${esc(farmRuntime.phaseNote)}</span>
         </div>
         <div class="rm-grid6">
-          <div class="rm-stat"><span class="rm-muted">已完成場數</span><b id="rm-farm-stat-runs">${farmCfg.maxRuns > 0 ? `${farmRuntime.runsDone} / ${farmCfg.maxRuns}` : `${farmRuntime.runsDone} 場`}</b></div>
+          <div class="rm-stat"><span class="rm-muted">一般場數</span><b id="rm-farm-stat-runs">${farmCfg.maxRuns > 0 ? `${farmRuntime.runsDone} / ${farmCfg.maxRuns}` : `${farmRuntime.runsDone} 場`}</b></div>
+          <div class="rm-stat"><span class="rm-muted">打王場數</span><b id="rm-farm-boss-runs">${farmRuntime.boss.bossRunsDone} 場</b></div>
           <div class="rm-stat"><span class="rm-muted">累計擊殺</span><b id="rm-farm-stat-kills">${farmRuntime.totalKills + farmRuntime.currentRunKills}</b></div>
           <div class="rm-stat"><span class="rm-muted">已掛時間</span><b id="rm-farm-stat-elapsed">${elapsedStr}</b></div>
         </div>
@@ -5644,13 +6275,52 @@
           ${farmRuntime.running
             ? `<button type="button" class="rm-btn danger" id="rm-farm-stop" style="flex:1">停止自動掛機（原地交回操作）</button>
                <button type="button" class="rm-btn sub" id="rm-farm-stop-lobby">停止並回大廳</button>`
-            : `<button type="button" class="rm-btn" id="rm-farm-start" style="flex:1">開始自動掛機</button>`}
+            : `<button type="button" class="rm-btn" id="rm-farm-start" style="flex:1">${startBtnLabel}</button>`}
         </div>
         ${missingAuto ? `<div class="rm-warn-box">提醒：此角色目前尚未開啟「${!plan.enabled && !plan.chestEnabled ? "自動選卡與自動開寶箱" : !plan.enabled ? "自動選卡" : "自動開寶箱"}」。建議先到「自動選卡」分頁開啟，否則掛機升級或開箱時會暫停等待手動選擇。</div>` : ""}
       </div>
 
       <div class="rm-group">
-        <div class="rm-sec">角色與掛機副本（隨遊戲更新自動讀取）</div>
+        <div class="rm-row">
+          <div class="rm-sec">世界王／副本王定時自動搶房（無需站 NPC 旁）</div>
+          <button type="button" class="rm-btn xs sub" id="rm-farm-boss-probe">立即查詢伺服器狀態</button>
+        </div>
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="bossSchedEnabled" ${farmCfg.bossSchedEnabled ? "checked" : ""}> <b>啟用定時自動搶房打王</b>（自動對齊伺服器時間，整點副本王／半點世界王第 1 秒自動進房、打完安全領獎離開）</label>
+        <div class="rm-muted" id="rm-farm-boss-next" style="padding:4px 8px;border:1px solid var(--rm-border);border-radius:6px;background:rgba(255,255,255,.03)">${esc(getBossNextSummaryText())}</div>
+        <div class="rm-row">
+          <span>待機模式</span>
+          <div class="rm-row" style="gap:4px">
+            <button type="button" class="rm-btn xs ${farmCfg.bossSchedMode === "wait_only" ? "" : "sub"}" data-boss-sched-mode="wait_only" ${farmRuntime.running ? "disabled" : ""}>模式 A：純等王（大廳待機）</button>
+            <button type="button" class="rm-btn xs ${farmCfg.bossSchedMode === "interrupt" ? "" : "sub"}" data-boss-sched-mode="interrupt" ${farmRuntime.running ? "disabled" : ""}>模式 B：平時刷本＋到點搶王</button>
+          </div>
+        </div>
+        <div class="rm-row">
+          <span>參加場次</span>
+          <div class="rm-row" style="gap:4px">
+            <button type="button" class="rm-btn xs ${farmCfg.bossTargetModes === "both" ? "" : "sub"}" data-boss-target-modes="both">副本王 + 世界王都打</button>
+            <button type="button" class="rm-btn xs ${farmCfg.bossTargetModes === "world" ? "" : "sub"}" data-boss-target-modes="world">僅世界王 (:30)</button>
+            <button type="button" class="rm-btn xs ${farmCfg.bossTargetModes === "dungeon" ? "" : "sub"}" data-boss-target-modes="dungeon">僅副本王 (:00)</button>
+          </div>
+        </div>
+        <div class="rm-row">
+          <span style="min-width:74px">目標 MVP</span>
+          <select id="rm-farm-boss-mvp" style="flex:1">
+            <option value="all" ${farmCfg.bossTargetMvp === "all" ? "selected" : ""}>全部開放中的 MVP（自動 · 未來新王自動支援）</option>
+            ${bossCatalog.mvps.map((m) => `<option value="${esc(m.id)}" ${farmCfg.bossTargetMvp === m.id ? "selected" : ""}>僅打：${esc(m.name)}</option>`).join("")}
+          </select>
+        </div>
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="bossMvpPriority" ${farmCfg.bossMvpPriority ? "checked" : ""}> 場內以 <b>MVP 為最優先打擊對象</b>（收窄撿寶距離避免跑太遠掉 DPS，持續鎖定王輸出）</label>
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="bossReenterOnDeath" ${farmCfg.bossReenterOnDeath ? "checked" : ""}> 意外陣亡或單場時間到、且王還沒倒時<b>自動重進續打</b>（保住參與獎與前 5 名貢獻獎）</label>
+        <div class="rm-row" style="flex-wrap:wrap;gap:8px">
+          <label class="rm-row" style="gap:6px">單場最多重進<input type="number" id="rm-farm-boss-reentries" min="1" max="10" value="${farmCfg.bossMaxReentries}" style="width:58px">次</label>
+          <label class="rm-row" style="gap:6px">打王撿寶半徑<input type="number" id="rm-farm-boss-pickr" min="150" max="900" step="30" value="${farmCfg.bossPickupRadius}" style="width:68px">px</label>
+          <label class="rm-row" style="gap:6px">領獎緩衝<input type="number" id="rm-farm-boss-exit" min="3" max="15" step="0.5" value="${farmCfg.bossExitDelaySec}" style="width:58px">秒</label>
+        </div>
+        <div class="rm-muted">${farmCfg.bossSchedMode === "interrupt" ? "模式 B 運作方式：平時自動掛下方選擇的一般副本，整點／半點開王第 1 秒會先安全結算保存當場戰利品，立刻搶進打王，打完等獎勵入庫再自動接回一般副本。" : "模式 A 運作方式：平時留在大廳低耗電待機倒數，整點／半點開王第 1 秒自動進房打王，打完等獎勵入庫後自動回大廳等下一場。"}</div>
+      </div>
+
+      <div class="rm-group">
+        <div class="rm-sec">角色與${farmCfg.bossSchedEnabled && farmCfg.bossSchedMode === "interrupt" ? "平時掛機副本（非開王時段自動刷此關）" : "掛機副本（隨遊戲更新自動讀取）"}</div>
         <div class="rm-row">
           <span style="min-width:60px">掛機角色</span>
           <select id="rm-farm-char" style="flex:1" ${farmRuntime.running ? "disabled" : ""}>
@@ -5659,15 +6329,17 @@
         </div>
         <div class="rm-row">
           <span style="min-width:60px">目標副本</span>
-          <select id="rm-farm-stage" style="flex:1" ${farmRuntime.running ? "disabled" : ""}>
+          <select id="rm-farm-stage" style="flex:1" ${farmRuntime.running || (farmCfg.bossSchedEnabled && farmCfg.bossSchedMode === "wait_only") ? "disabled" : ""}>
             ${optGroup("一般副本（依等級）", normalList)}
             ${optGroup("活動副本", seasonList)}
             ${optGroup("特殊挑戰副本（刷全 MVP 成就推薦）", specialList)}
-            ${optGroup("世界王（需手動選取 · 活動結束自動停掛）", wbList)}
+            ${optGroup("世界王／副本王（手動立即進場用）", wbList)}
           </select>
         </div>
+        ${farmCfg.bossSchedEnabled && farmCfg.bossSchedMode === "wait_only" ? `<div class="rm-muted">目前為「模式 A：純等王」，啟動後將直接大廳待機等王，不刷一般副本。</div>` : ""}
+        ${farmCfg.bossSchedEnabled && farmCfg.bossSchedMode === "interrupt" && curStage && curStage.group === "worldboss" ? `<div class="rm-warn-box">提示：模式 B 啟動時會自動挑選一般副本作為平時掛機目標，建議上方目標副本直接選你想平時刷的一般副本（例如古城監獄 2 樓）。</div>` : ""}
         ${curStage && curStage.group === "special" ? `<div class="rm-muted">全 MVP 挑戰副本：前 45 秒刷波利開 1 z 寶箱，1 分鐘後全場所有 MVP / Mini 同時登場，可直接掛機解 MVP 擊殺成就（本關無一般裝備掉落與角色經驗）。</div>` : ""}
-        ${curStage && curStage.group === "worldboss" ? `<div class="rm-warn-box">世界王模式：進場前會先檢查全服活動是否開放，固定標準難度與 2 倍速；若活動結束或蟻后已被全服擊敗，會自動安全停止掛機。</div>` : ""}
+        ${!farmCfg.bossSchedEnabled && curStage && curStage.group === "worldboss" ? `<div class="rm-warn-box">手動進王模式：進場前會先檢查全服活動是否開放，固定標準難度與 2 倍速；若想要每半小時自動搶房免顧機，請直接勾選上方「啟用定時自動搶房打王」。</div>` : ""}
         <div class="rm-row">
           <span>場內戰鬥速率（保留原難度滑桿，不影響掉率）</span>
           <div class="rm-row" style="gap:4px">
@@ -6298,9 +6970,6 @@
       btn.addEventListener("click", () => {
         const pace = Number(btn.dataset.farmPace);
         saveFarmCfg({ pace });
-        if (key === "gwAssistHud") {
-          toggleGwAssistHud(el.checked, true);
-        }
         if (farmRuntime.running) {
           const bridge = globalThis.__RO_MOD_BRIDGE;
           const g = (bridge && typeof bridge.getGame === "function" ? bridge.getGame() : null) || activeGame;
@@ -6310,6 +6979,46 @@
         }
         renderPanel();
       });
+    });
+    panelEl.querySelector("#rm-farm-boss-probe")?.addEventListener("click", () => {
+      farmRuntime.boss.statusText = "正在向伺服器查詢最新開王時間…";
+      updateFarmLiveDom();
+      void pollBossScheduleNow(true);
+    });
+    panelEl.querySelectorAll("[data-boss-sched-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        saveFarmCfg({ bossSchedMode: btn.dataset.bossSchedMode === "wait_only" ? "wait_only" : "interrupt" });
+        renderPanel();
+      });
+    });
+    panelEl.querySelectorAll("[data-boss-target-modes]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const m = btn.dataset.bossTargetModes;
+        saveFarmCfg({ bossTargetModes: m === "world" || m === "dungeon" ? m : "both" });
+        if (farmRuntime.running && farmCfg.bossSchedEnabled && !farmRuntime.boss.inBossRun) {
+          void pollBossScheduleNow(false);
+        }
+        renderPanel();
+      });
+    });
+    panelEl.querySelector("#rm-farm-boss-mvp")?.addEventListener("change", (e) => {
+      saveFarmCfg({ bossTargetMvp: e.target.value || "all" });
+      if (farmRuntime.running && farmCfg.bossSchedEnabled && !farmRuntime.boss.inBossRun) {
+        void pollBossScheduleNow(false);
+      }
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-farm-boss-reentries")?.addEventListener("change", (e) => {
+      saveFarmCfg({ bossMaxReentries: Math.floor(clampNum(e.target.value, 1, 10, 3)) });
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-farm-boss-pickr")?.addEventListener("change", (e) => {
+      saveFarmCfg({ bossPickupRadius: Math.round(clampNum(e.target.value, 150, 900, 360)) });
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-farm-boss-exit")?.addEventListener("change", (e) => {
+      saveFarmCfg({ bossExitDelaySec: Number(clampNum(e.target.value, 3, 15, 5).toFixed(1)) });
+      renderPanel();
     });
     panelEl.querySelectorAll("[data-farm-move]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -6329,12 +7038,20 @@
           toggleGwAssistHud(el.checked, true);
         }
         if (farmRuntime.running) {
-          if (key === "bgWorker") {
-            if (el.checked) startFarmWorker();
+          if (key === "bgWorker" || key === "bossSchedEnabled") {
+            if (farmCfg.bgWorker || farmCfg.bossSchedEnabled) startFarmWorker();
             else stopFarmWorker();
-          } else if (key === "audioKeepAlive") {
+          }
+          if (key === "audioKeepAlive") {
             if (el.checked) startAudioKeepAlive();
             else stopAudioKeepAlive();
+          }
+          if (key === "bossSchedEnabled") {
+            if (el.checked) {
+              void pollBossScheduleNow(false);
+            } else {
+              clearBossSchedTimers();
+            }
           }
         }
         renderPanel();
