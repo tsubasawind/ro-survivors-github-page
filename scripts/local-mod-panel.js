@@ -2,6 +2,7 @@
   const MOD_KEY = "ro-survivors.local-mod.cfg.v1";
   const AUTO_KEY = "ro-survivors.local-mod.auto.v1";
   const FARM_KEY = "ro-survivors.local-mod.farm.v1";
+  const GUARD_KEY = "ro-survivors.local-mod.guard.v1";
   const FAB_POS_KEY = "ro-survivors.local-mod.fab.v1";
   const DPS_POS_KEY = "ro-survivors.local-mod.dps.pos.v1";
   const GW_HUD_POS_KEY = "ro-survivors.local-mod.gw-hud.pos.v1";
@@ -2798,6 +2799,8 @@
     isGamepadBlocked: () => isGamepadBlocked(),
     onDamageLog: (g, src, part, dmg, raw) => onDamageLog(g, src, part, dmg, raw),
     onBossDamage: (g, src, part, mainDmg, provDmg, bossType) => onBossDamage(g, src, part, mainDmg, provDmg, bossType),
+    guardStashWrite: (stash, registerRemoved, getEquippedMap, collectCosmetics) =>
+      guardStashWrite(stash, registerRemoved, getEquippedMap, collectCosmetics),
     getBonusStat: (charObj) => {
       const target = charObj || activeChar;
       const charVal = Math.floor(Number(target && target._modBonusStat) || 0);
@@ -2828,6 +2831,297 @@
     singleMax: 100000,
     charCount: 15,
   };
+
+  // ---------- 資產防護閥（自動封頂攔截 ＋ 多組 6 維保留規則組 ＋ 手動拆分賣刪） ----------
+  const GUARD_TARGET_OPTIONS = [
+    { id: "all", label: "全部裝備（含武器＋防具）" },
+    { id: "all_armor", label: "全部防具與飾品（不含武器）" },
+    { id: "slot:head_top", label: "部位：頭上" },
+    { id: "slot:head_mid", label: "部位：頭中" },
+    { id: "slot:head_low", label: "部位：頭下" },
+    { id: "slot:armor", label: "部位：盔甲" },
+    { id: "slot:garment", label: "部位：披肩" },
+    { id: "slot:shoes", label: "部位：鞋子" },
+    { id: "slot:acc", label: "部位：飾品" },
+    { id: "slot:shield", label: "部位：盾牌" },
+    { id: "slot:weapon", label: "武器：全部武器" },
+    ...Object.entries(WTYPE_LABELS).map(([k, zh]) => ({ id: "wtype:" + k, label: "武器：" + zh })),
+  ];
+
+  const DEFAULT_GUARD = {
+    kafraCapEnabled: false,
+    kafraCap: 9000000,
+    dustCapEnabled: false,
+    dustCap: 900000,
+    cardCapEnabled: false,
+    normalCardCap: 10,
+    rareCardCap: 8,
+    cardOverflowAction: "drop", // "drop" | "sell"
+    gearAutoEnabled: false,
+    gearAction: "sell",         // "sell" | "delete"
+    gearAutoCollectCos: true,
+    gearMaxTier: 3,
+    gearSellQualities: [0, 1, 2, 3],
+    gearProtectRelic: true,
+    gearProtectRareItem: false,
+    keepRulesEnabled: true,
+    keepRulesStrict: true,
+    keepRules: [
+      { id: "rule_1", enabled: true, target: "wtype:롯드", minTier: 4, minQuality: 3, stats: ["int", "dex"] },
+      { id: "rule_2", enabled: true, target: "wtype:활", minTier: 4, minQuality: 3, stats: ["dex", "str"] },
+    ],
+  };
+
+  function normalizeGuardRule(r, idx) {
+    const validStats = Array.isArray(r && r.stats)
+      ? [...new Set(r.stats.filter((s) => STAT_KEYS.includes(s)))]
+      : [];
+    return {
+      id: (r && typeof r.id === "string" && r.id) ? r.id : ("rule_" + (idx + 1) + "_" + Date.now().toString(36)),
+      enabled: !r || r.enabled !== false,
+      target: (r && typeof r.target === "string" && GUARD_TARGET_OPTIONS.some((o) => o.id === r.target)) ? r.target : "all",
+      minTier: Math.max(1, Math.min(4, Math.floor(Number(r && r.minTier) || 1))),
+      minQuality: Math.max(0, Math.min(5, Math.floor(Number(r && r.minQuality) || 0))),
+      stats: validStats,
+    };
+  }
+
+  function loadGuardCfg() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(GUARD_KEY) || "null");
+      if (!raw || typeof raw !== "object") {
+        return {
+          ...DEFAULT_GUARD,
+          gearSellQualities: [...DEFAULT_GUARD.gearSellQualities],
+          keepRules: DEFAULT_GUARD.keepRules.map((r, i) => normalizeGuardRule(r, i)),
+        };
+      }
+      const quals = Array.isArray(raw.gearSellQualities)
+        ? [...new Set(raw.gearSellQualities.map(Number).filter((q) => Number.isInteger(q) && q >= 0 && q <= 5))]
+        : [...DEFAULT_GUARD.gearSellQualities];
+      const rules = Array.isArray(raw.keepRules)
+        ? raw.keepRules.map((r, i) => normalizeGuardRule(r, i))
+        : DEFAULT_GUARD.keepRules.map((r, i) => normalizeGuardRule(r, i));
+      return {
+        kafraCapEnabled: !!raw.kafraCapEnabled,
+        kafraCap: Math.floor(clampNum(raw.kafraCap, 0, 10000000, DEFAULT_GUARD.kafraCap)),
+        dustCapEnabled: !!raw.dustCapEnabled,
+        dustCap: Math.floor(clampNum(raw.dustCap, 0, 1000000, DEFAULT_GUARD.dustCap)),
+        cardCapEnabled: !!raw.cardCapEnabled,
+        normalCardCap: Math.floor(clampNum(raw.normalCardCap, 0, 9999, DEFAULT_GUARD.normalCardCap)),
+        rareCardCap: Math.floor(clampNum(raw.rareCardCap, 0, 9999, DEFAULT_GUARD.rareCardCap)),
+        cardOverflowAction: raw.cardOverflowAction === "sell" ? "sell" : "drop",
+        gearAutoEnabled: !!raw.gearAutoEnabled,
+        gearAction: raw.gearAction === "delete" ? "delete" : "sell",
+        gearAutoCollectCos: raw.gearAutoCollectCos !== false,
+        gearMaxTier: Math.max(1, Math.min(4, Math.floor(Number(raw.gearMaxTier) || DEFAULT_GUARD.gearMaxTier))),
+        gearSellQualities: quals,
+        gearProtectRelic: raw.gearProtectRelic !== false,
+        gearProtectRareItem: !!raw.gearProtectRareItem,
+        keepRulesEnabled: raw.keepRulesEnabled !== false,
+        keepRulesStrict: raw.keepRulesStrict !== false,
+        keepRules: rules,
+      };
+    } catch {
+      return {
+        ...DEFAULT_GUARD,
+        gearSellQualities: [...DEFAULT_GUARD.gearSellQualities],
+        keepRules: DEFAULT_GUARD.keepRules.map((r, i) => normalizeGuardRule(r, i)),
+      };
+    }
+  }
+
+  let guardCfg = loadGuardCfg();
+  let guardCardSplitScope = "all"; // "all" | "normal" | "rare"
+  let guardCardSplitKeep = 4;
+  const guardStats = {
+    gearCleaned: 0,
+    cardsCapped: 0,
+    kafraCappedCount: 0,
+    dustCappedCount: 0,
+  };
+
+  function saveGuardCfg(patch) {
+    const merged = { ...guardCfg, ...(patch || {}) };
+    try { localStorage.setItem(GUARD_KEY, JSON.stringify(merged)); } catch {}
+    guardCfg = loadGuardCfg();
+    return guardCfg;
+  }
+
+  function ruleAppliesToItem(rule, def) {
+    if (!rule || !def) return false;
+    const t = rule.target || "all";
+    if (t === "all") return true;
+    if (t === "all_armor") return def.slot !== "weapon";
+    if (t.startsWith("slot:")) return def.slot === t.slice(5);
+    if (t.startsWith("wtype:")) return def.slot === "weapon" && def.wtype === t.slice(6);
+    return false;
+  }
+
+  function itemMatchesKeepRule(item, def, rule) {
+    if (!item || !def || !rule || !rule.enabled) return false;
+    if (!ruleAppliesToItem(rule, def)) return false;
+    const tier = Math.max(1, Math.floor(Number(item.tier) || 1));
+    const qual = Math.max(0, Math.floor(Number(item.quality) || 0));
+    if (tier < (rule.minTier || 1)) return false;
+    if (qual < (rule.minQuality || 0)) return false;
+    const reqStats = Array.isArray(rule.stats) ? rule.stats : [];
+    if (!reqStats.length) return true;
+    const present = new Set();
+    if (Array.isArray(item.affixes)) {
+      for (const af of item.affixes) {
+        if (af && typeof af.stat === "string" && Number(af.value) > 0) present.add(af.stat);
+      }
+    }
+    for (const s of reqStats) {
+      if (!present.has(s)) return false;
+    }
+    return true;
+  }
+
+  function evaluateGearAgainstGuard(item, eqMap, gcfg) {
+    if (!item || !item.uid) return { remove: false, reason: "invalid" };
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    const def = bridge && bridge.items ? bridge.items[item.itemId] : null;
+    if (def && def.starter) return { remove: false, reason: "starter" };
+    if (eqMap && typeof eqMap.has === "function" && eqMap.has(item.uid)) return { remove: false, reason: "worn" };
+    const refine = Math.floor(Number(item.refine) || 0);
+    if (refine > 0) return { remove: false, reason: "refined" };
+    if (Array.isArray(item.cards) && item.cards.some((c) => c !== null && c !== undefined)) return { remove: false, reason: "carded" };
+    if (Array.isArray(item.jewels) && item.jewels.some((j) => !!j)) return { remove: false, reason: "jeweled" };
+
+    const qual = Math.max(0, Math.floor(Number(item.quality) || 0));
+    const tier = Math.max(1, Math.floor(Number(item.tier) || 1));
+    if (gcfg.gearProtectRelic && qual >= 5) return { remove: false, reason: "relic" };
+    if (gcfg.gearProtectRareItem && CLOUD_RARE_ITEMS.has(Number(item.itemId))) return { remove: false, reason: "rare_item" };
+
+    if (gcfg.keepRulesEnabled && def && Array.isArray(gcfg.keepRules) && gcfg.keepRules.length) {
+      const applicable = gcfg.keepRules.filter((r) => r && r.enabled && ruleAppliesToItem(r, def));
+      if (applicable.length) {
+        for (const r of applicable) {
+          if (itemMatchesKeepRule(item, def, r)) return { remove: false, reason: "matched_rule" };
+        }
+        if (gcfg.keepRulesStrict) return { remove: true, reason: "strict_no_match" };
+      }
+    }
+
+    if (tier <= gcfg.gearMaxTier && Array.isArray(gcfg.gearSellQualities) && gcfg.gearSellQualities.includes(qual)) {
+      return { remove: true, reason: "general_filter" };
+    }
+    return { remove: false, reason: "default_keep" };
+  }
+
+  function estimateGearSellPrice(item) {
+    try {
+      const fn = globalThis.__RO_MOD_BRIDGE?.gearSellPrice;
+      if (typeof fn === "function") return Math.max(0, Math.round(Number(fn(item)) || 0));
+    } catch {}
+    return 0;
+  }
+
+  function estimateCardSellPrice(cid) {
+    try {
+      const fn = globalThis.__RO_MOD_BRIDGE?.cardSellPrice;
+      if (typeof fn === "function") return Math.max(0, Math.round(Number(fn(cid)) || 0));
+    } catch {}
+    return 150;
+  }
+
+  function guardStashWrite(stash, registerRemoved, getEquippedMap, collectCosmetics) {
+    if (!stash || typeof stash !== "object") return;
+    const gcfg = guardCfg;
+    if (!gcfg.kafraCapEnabled && !gcfg.dustCapEnabled && !gcfg.cardCapEnabled && !gcfg.gearAutoEnabled) return;
+
+    const prev = readJson(ACCOUNT_KEY, null);
+    const prevKafra = Math.max(0, Math.floor(Number(prev && prev.kafra) || 0));
+    const prevDust = Math.max(0, Math.floor(Number(prev && prev.dust) || 0));
+    const prevCards = (prev && prev.cards && typeof prev.cards === "object") ? prev.cards : {};
+    const prevUids = new Set(Array.isArray(prev && prev.inventory) ? prev.inventory.map((x) => x && x.uid).filter(Boolean) : []);
+
+    let addedKafra = 0;
+
+    // 1. 裝備自動販賣／刪除（僅對本次新入庫的未保護裝備生效，避免突然清光舊倉庫；舊倉庫可由手動批次鈕一次清）
+    if (gcfg.gearAutoEnabled && Array.isArray(stash.inventory) && stash.inventory.length) {
+      let eqMap = null;
+      try { eqMap = typeof getEquippedMap === "function" ? getEquippedMap() : getEquippedUidMap(readJson(CHARS_KEY, [])); } catch {}
+      const kept = [];
+      const cosCollect = [];
+      const bridge = globalThis.__RO_MOD_BRIDGE;
+      const cosTable = bridge && bridge.cosmetics ? bridge.cosmetics : null;
+      for (const item of stash.inventory) {
+        if (!item || !item.uid || prevUids.has(item.uid)) {
+          kept.push(item);
+          continue;
+        }
+        const verdict = evaluateGearAgainstGuard(item, eqMap, gcfg);
+        if (verdict.remove) {
+          if (gcfg.gearAutoCollectCos && cosTable && cosTable[item.itemId]?.collection) {
+            cosCollect.push(item);
+          }
+          if (typeof registerRemoved === "function") {
+            try { registerRemoved(item.uid); } catch {}
+          }
+          if (gcfg.gearAction === "sell") {
+            addedKafra += estimateGearSellPrice(item);
+          }
+          guardStats.gearCleaned += 1;
+        } else {
+          kept.push(item);
+        }
+      }
+      if (kept.length !== stash.inventory.length) {
+        stash.inventory = kept;
+      }
+      if (cosCollect.length && typeof collectCosmetics === "function") {
+        try { collectCosmetics(cosCollect); } catch {}
+      }
+    }
+
+    // 2. 卡片自動上限攔截（不誤扣原本已超標的舊卡，只擋住新增超過上限的張數）
+    if (gcfg.cardCapEnabled && stash.cards && typeof stash.cards === "object") {
+      for (const [cidStr, rawVal] of Object.entries(stash.cards)) {
+        const cid = Number(cidStr);
+        const curVal = Math.max(0, Math.floor(Number(rawVal) || 0));
+        const isRare = CLOUD_RARE_CARDS.has(cid);
+        const cap = isRare ? gcfg.rareCardCap : gcfg.normalCardCap;
+        if (!(cap > 0)) continue;
+        const oldVal = Math.max(0, Math.floor(Number(prevCards[cidStr]) || 0));
+        const effCap = Math.max(cap, oldVal);
+        if (curVal > effCap) {
+          const excess = curVal - effCap;
+          stash.cards[cidStr] = effCap;
+          guardStats.cardsCapped += excess;
+          if (gcfg.cardOverflowAction === "sell") {
+            addedKafra += excess * estimateCardSellPrice(cid);
+          }
+        }
+      }
+    }
+
+    if (addedKafra > 0) {
+      stash.kafra = Math.max(0, Math.round((Number(stash.kafra) || 0) + addedKafra));
+    }
+
+    // 3. 卡普拉點數軟上限封頂（花費往下扣照常，新增不准越過封頂線）
+    if (gcfg.kafraCapEnabled) {
+      const curKafra = Math.max(0, Math.floor(Number(stash.kafra) || 0));
+      const effKafraCap = Math.max(gcfg.kafraCap, prevKafra);
+      if (curKafra > effKafraCap) {
+        stash.kafra = effKafraCap;
+        guardStats.kafraCappedCount += 1;
+      }
+    }
+
+    // 4. 粉塵軟上限封頂
+    if (gcfg.dustCapEnabled && stash.dust !== undefined) {
+      const curDust = Math.max(0, Math.floor(Number(stash.dust) || 0));
+      const effDustCap = Math.max(gcfg.dustCap, prevDust);
+      if (curDust > effDustCap) {
+        stash.dust = effDustCap;
+        guardStats.dustCappedCount += 1;
+      }
+    }
+  }
 
   function fmtNum(n) {
     return (Number(n) || 0).toLocaleString("en-US");
@@ -3438,6 +3732,7 @@
       cfg: loadCfg(),
       auto: loadAutoStore(),
       farm: loadFarmCfg(),
+      guard: loadGuardCfg(),
     };
   }
 
@@ -3460,6 +3755,11 @@
     if (modObj.farm && typeof modObj.farm === "object") {
       try { localStorage.setItem(FARM_KEY, JSON.stringify({ ...DEFAULT_FARM, ...modObj.farm })); } catch {}
       farmCfg = loadFarmCfg();
+      applied = true;
+    }
+    if (modObj.guard && typeof modObj.guard === "object") {
+      try { localStorage.setItem(GUARD_KEY, JSON.stringify(modObj.guard)); } catch {}
+      guardCfg = loadGuardCfg();
       applied = true;
     }
     if (applied) {
@@ -4866,11 +5166,218 @@
     `;
   }
 
+  function renderAssetGuardSection() {
+    const gcfg = guardCfg;
+    const chars = readJson(CHARS_KEY, []);
+    const acc = readJson(ACCOUNT_KEY, { kafra: 0, dust: 0, cards: {}, inventory: [] });
+    const inv = Array.isArray(acc && acc.inventory) ? acc.inventory : [];
+    const eqMap = getEquippedUidMap(Array.isArray(chars) ? chars : []);
+    const bridge = globalThis.__RO_MOD_BRIDGE;
+    const itemTable = bridge && bridge.items ? bridge.items : {};
+
+    // 預覽目前倉庫套用規則組的保留／待清理件數與預估賣價
+    let batchRemoveCount = 0;
+    let batchKeepCount = 0;
+    let batchEstKafra = 0;
+    const ruleHitCounts = new Map();
+    for (const r of gcfg.keepRules) ruleHitCounts.set(r.id, 0);
+
+    for (const it of inv) {
+      if (!it || !it.uid) continue;
+      const def = itemTable[it.itemId];
+      if (def) {
+        for (const r of gcfg.keepRules) {
+          if (r.enabled && itemMatchesKeepRule(it, def, r)) {
+            ruleHitCounts.set(r.id, (ruleHitCounts.get(r.id) || 0) + 1);
+          }
+        }
+      }
+      const v = evaluateGearAgainstGuard(it, eqMap, gcfg);
+      if (v.remove) {
+        batchRemoveCount += 1;
+        batchEstKafra += estimateGearSellPrice(it);
+      } else {
+        batchKeepCount += 1;
+      }
+    }
+
+    // 預覽卡片拆分保留 N 張統計
+    const cardMap = (acc && acc.cards && typeof acc.cards === "object") ? acc.cards : {};
+    let splitTypes = 0;
+    let splitExcess = 0;
+    let splitEstKafra = 0;
+    for (const [cidStr, rawVal] of Object.entries(cardMap)) {
+      const cid = Number(cidStr);
+      const cnt = Math.max(0, Math.floor(Number(rawVal) || 0));
+      const isRare = CLOUD_RARE_CARDS.has(cid);
+      if (guardCardSplitScope === "rare" && !isRare) continue;
+      if (guardCardSplitScope === "normal" && isRare) continue;
+      if (cnt > guardCardSplitKeep) {
+        const diff = cnt - guardCardSplitKeep;
+        splitTypes += 1;
+        splitExcess += diff;
+        splitEstKafra += diff * estimateCardSellPrice(cid);
+      }
+    }
+
+    const curKafra = Math.max(0, Math.floor(Number(acc && acc.kafra) || 0));
+    const curDust = Math.max(0, Math.floor(Number(acc && acc.dust) || 0));
+    const kafraOver = curKafra > gcfg.kafraCap;
+    const dustOver = curDust > gcfg.dustCap;
+
+    return `
+      <div class="rm-group">
+        <div class="rm-row">
+          <span class="rm-sec">資產自動封頂與防爆倉攔截（即時生效 · 防超過雲端上限）</span>
+          <span class="rm-muted" style="font-size:11px">本次已攔截：裝 ${guardStats.gearCleaned} · 卡 ${guardStats.cardsCapped}</span>
+        </div>
+        <div class="rm-muted">以下攔截於寫入倉庫前即時執行；<b>不會無故扣除原本已超標的舊點數或舊卡</b>，只擋住新增超過上限的部分（想裁切舊資產請按右側按鈕）。</div>
+
+        <div class="rm-row">
+          <label class="rm-chk"><input type="checkbox" data-guard-chk="kafraCapEnabled" ${gcfg.kafraCapEnabled ? "checked" : ""}> 卡普拉封頂不再增加</label>
+          <div class="rm-row" style="gap:4px">
+            <input type="number" id="rm-guard-kafra-cap" min="0" max="10000000" step="100000" value="${gcfg.kafraCap}" style="width:105px">
+            ${kafraOver ? `<button type="button" class="rm-btn xs warn" id="rm-guard-trim-kafra">裁切至上限</button>` : `<span class="rm-muted" style="font-size:11px">現 ${fmtNum(curKafra)}</span>`}
+          </div>
+        </div>
+        <div class="rm-row">
+          <label class="rm-chk"><input type="checkbox" data-guard-chk="dustCapEnabled" ${gcfg.dustCapEnabled ? "checked" : ""}> 粉塵 (Dust) 封頂不再增加</label>
+          <div class="rm-row" style="gap:4px">
+            <input type="number" id="rm-guard-dust-cap" min="0" max="1000000" step="10000" value="${gcfg.dustCap}" style="width:105px">
+            ${dustOver ? `<button type="button" class="rm-btn xs warn" id="rm-guard-trim-dust">裁切至上限</button>` : `<span class="rm-muted" style="font-size:11px">現 ${fmtNum(curDust)}</span>`}
+          </div>
+        </div>
+
+        <div style="border-top:1px dashed rgba(148,163,184,.2);padding-top:6px;display:flex;flex-direction:column;gap:5px">
+          <label class="rm-chk"><input type="checkbox" data-guard-chk="cardCapEnabled" ${gcfg.cardCapEnabled ? "checked" : ""}> 啟用卡片自動上限（超過張數不再增加或自動折算賣出，設 0 為不限）</label>
+          <div class="rm-row" style="gap:8px;justify-content:flex-start;flex-wrap:wrap">
+            <label class="rm-row" style="gap:4px;font-size:12px">一般卡上限 <input type="number" id="rm-guard-norm-card-cap" min="0" max="9999" value="${gcfg.normalCardCap}" style="width:62px"></label>
+            <label class="rm-row" style="gap:4px;font-size:12px">${CLOUD_RARE_CARDS.size} 種稀有卡上限 <input type="number" id="rm-guard-rare-card-cap" min="0" max="9999" value="${gcfg.rareCardCap}" style="width:62px"></label>
+            <div class="rm-row" style="gap:4px">
+              <button type="button" class="rm-btn xs ${gcfg.cardOverflowAction === "drop" ? "" : "sub"}" data-guard-card-act="drop">純攔截不加點</button>
+              <button type="button" class="rm-btn xs ${gcfg.cardOverflowAction === "sell" ? "" : "sub"}" data-guard-card-act="sell">超出賣成卡普拉</button>
+            </div>
+          </div>
+        </div>
+
+        <div style="border-top:1px dashed rgba(148,163,184,.2);padding-top:6px;display:flex;flex-direction:column;gap:5px">
+          <div class="rm-row">
+            <label class="rm-chk"><input type="checkbox" data-guard-chk="gearAutoEnabled" ${gcfg.gearAutoEnabled ? "checked" : ""}> 啟用新掉裝備自動販賣／刪除（永遠保護穿著中、精煉、插卡、插寶石）</label>
+            <div class="rm-row" style="gap:4px">
+              <button type="button" class="rm-btn xs ${gcfg.gearAction === "sell" ? "" : "sub"}" data-guard-gear-act="sell">自動賣出</button>
+              <button type="button" class="rm-btn xs ${gcfg.gearAction === "delete" ? "" : "sub"}" data-guard-gear-act="delete">直接刪除</button>
+            </div>
+          </div>
+          <div class="rm-row" style="gap:4px;justify-content:flex-start;flex-wrap:wrap">
+            <span style="font-size:12px">一般自動清品質：</span>
+            ${QUALITIES.map((q) => {
+              const on = gcfg.gearSellQualities.includes(q.id);
+              return `<button type="button" class="rm-btn xs ${on ? "" : "sub"}" data-guard-qual="${q.id}" style="${on ? "" : "opacity:.6"}">${esc(q.name)}</button>`;
+            }).join("")}
+          </div>
+          <div class="rm-row" style="gap:8px;justify-content:flex-start;flex-wrap:wrap">
+            <label class="rm-row" style="gap:4px;font-size:12px">一般清理階級範圍
+              <select id="rm-guard-max-tier">
+                <option value="1" ${gcfg.gearMaxTier === 1 ? "selected" : ""}>僅 T1</option>
+                <option value="2" ${gcfg.gearMaxTier === 2 ? "selected" : ""}>T1～T2</option>
+                <option value="3" ${gcfg.gearMaxTier === 3 ? "selected" : ""}>T1～T3（保留 T4）</option>
+                <option value="4" ${gcfg.gearMaxTier === 4 ? "selected" : ""}>T1～T4 全部階級</option>
+              </select>
+            </label>
+            <label class="rm-chk" style="font-weight:400;font-size:12px"><input type="checkbox" data-guard-chk="gearProtectRelic" ${gcfg.gearProtectRelic ? "checked" : ""}>保護聖物</label>
+            <label class="rm-chk" style="font-weight:400;font-size:12px"><input type="checkbox" data-guard-chk="gearProtectRareItem" ${gcfg.gearProtectRareItem ? "checked" : ""}>保護指定罕見裝</label>
+            <label class="rm-chk" style="font-weight:400;font-size:12px"><input type="checkbox" data-guard-chk="gearAutoCollectCos" ${gcfg.gearAutoCollectCos ? "checked" : ""}>先收錄新外觀</label>
+          </div>
+        </div>
+      </div>
+
+      <div class="rm-group">
+        <div class="rm-row">
+          <span class="rm-sec">自訂 6 維屬性保留規則組（共 ${gcfg.keepRules.length} 組 · 符合任一組即保留）</span>
+          <button type="button" class="rm-btn xs" id="rm-guard-add-rule">+ 新增規則組</button>
+        </div>
+        <div class="rm-row" style="gap:10px;justify-content:flex-start;flex-wrap:wrap">
+          <label class="rm-chk" style="font-weight:400;font-size:12px"><input type="checkbox" data-guard-chk="keepRulesEnabled" ${gcfg.keepRulesEnabled ? "checked" : ""}>啟用保留規則組</label>
+          <label class="rm-chk" style="font-weight:400;font-size:12px" title="例如設了「法杖留 INT+DEX」與「法杖留 INT+VIT」，則未同時符合任一組的其他法杖（含 T4 傳說）一律自動賣刪"><input type="checkbox" data-guard-chk="keepRulesStrict" ${gcfg.keepRulesStrict ? "checked" : ""}>嚴格模式：已設規則的武器／部位，不符任一組即自動賣刪</label>
+        </div>
+        <div class="rm-list" data-scroll-id="guard-rules-list" style="max-height:270px">
+          ${gcfg.keepRules.map((r, idx) => {
+            const hits = ruleHitCounts.get(r.id) || 0;
+            return `
+              <div class="rm-auto-card ${r.enabled ? "on" : ""}" style="gap:5px">
+                <div class="rm-row" style="gap:5px;flex-wrap:wrap">
+                  <label class="rm-chk" style="font-weight:700;font-size:12px"><input type="checkbox" data-rule-en="${esc(r.id)}" ${r.enabled ? "checked" : ""}>第 ${idx + 1} 組</label>
+                  <select data-rule-target="${esc(r.id)}" style="flex:1;min-width:130px">
+                    ${GUARD_TARGET_OPTIONS.map((o) => `<option value="${esc(o.id)}" ${r.target === o.id ? "selected" : ""}>${esc(o.label)}</option>`).join("")}
+                  </select>
+                  <select data-rule-tier="${esc(r.id)}" style="width:74px" title="最低階級">
+                    <option value="1" ${r.minTier === 1 ? "selected" : ""}>T1+</option>
+                    <option value="2" ${r.minTier === 2 ? "selected" : ""}>T2+</option>
+                    <option value="3" ${r.minTier === 3 ? "selected" : ""}>T3+</option>
+                    <option value="4" ${r.minTier === 4 ? "selected" : ""}>僅 T4</option>
+                  </select>
+                  <select data-rule-qual="${esc(r.id)}" style="width:86px" title="最低品質">
+                    <option value="0" ${r.minQuality === 0 ? "selected" : ""}>品質不限</option>
+                    <option value="2" ${r.minQuality === 2 ? "selected" : ""}>稀有+</option>
+                    <option value="3" ${r.minQuality === 3 ? "selected" : ""}>史詩+</option>
+                    <option value="4" ${r.minQuality === 4 ? "selected" : ""}>傳說+</option>
+                    <option value="5" ${r.minQuality === 5 ? "selected" : ""}>僅聖物</option>
+                  </select>
+                  <span class="rm-tag ${hits > 0 ? "ok" : ""}" title="目前倉庫命中此規則件數">命中 ${hits}</span>
+                  <button type="button" class="rm-btn xs danger" data-rule-del="${esc(r.id)}" title="刪除此規則組">−</button>
+                </div>
+                <div class="rm-row" style="gap:6px;justify-content:flex-start;flex-wrap:wrap">
+                  <span class="rm-muted" style="font-size:11px">同時包含詞綴：</span>
+                  ${STAT_KEYS.map((sk) => {
+                    const has = r.stats.includes(sk);
+                    return `<label class="rm-chk" style="font-weight:${has ? "700" : "400"};font-size:11.5px;gap:3px"><input type="checkbox" data-rule-stat="${esc(r.id)}:${sk}" ${has ? "checked" : ""}>${sk.toUpperCase()}</label>`;
+                  }).join("")}
+                </div>
+              </div>
+            `;
+          }).join("") || `<div class="rm-muted">尚無規則組，點右上角「+ 新增規則組」即可建立（例如法杖留 INT+DEX、弓留 DEX+STR）。</div>`}
+        </div>
+      </div>
+
+      <div class="rm-group">
+        <div class="rm-sec">手動批次整理現有倉庫（執行前自動備份快照，誤刪可一鍵還原）</div>
+        <div class="rm-row" style="background:rgba(15,23,42,.5);padding:7px 9px;border-radius:6px;flex-wrap:wrap;gap:6px">
+          <div style="font-size:12px">
+            <b>現有裝備依上方規則整理</b>：保留 <b>${fmtNum(batchKeepCount)}</b> 件 · 可清理裸裝 <b style="color:#fbbf24">${fmtNum(batchRemoveCount)}</b> 件
+            <span class="rm-muted">（估計賣價 ${fmtNum(batchEstKafra)} 卡普拉）</span>
+          </div>
+          <div class="rm-row" style="gap:4px">
+            <button type="button" class="rm-btn xs" id="rm-guard-batch-gear-sell" ${batchRemoveCount <= 0 ? "disabled" : ""}>一鍵賣出 (${fmtNum(batchRemoveCount)})</button>
+            <button type="button" class="rm-btn xs warn" id="rm-guard-batch-gear-del" ${batchRemoveCount <= 0 ? "disabled" : ""}>一鍵刪除 (${fmtNum(batchRemoveCount)})</button>
+          </div>
+        </div>
+        <div class="rm-row" style="background:rgba(15,23,42,.5);padding:7px 9px;border-radius:6px;flex-wrap:wrap;gap:6px">
+          <div class="rm-row" style="gap:6px;flex-wrap:wrap;font-size:12px">
+            <b>卡片拆分保留</b>
+            <select id="rm-guard-card-scope">
+              <option value="all" ${guardCardSplitScope === "all" ? "selected" : ""}>全部卡片</option>
+              <option value="normal" ${guardCardSplitScope === "normal" ? "selected" : ""}>僅一般卡</option>
+              <option value="rare" ${guardCardSplitScope === "rare" ? "selected" : ""}>僅 ${CLOUD_RARE_CARDS.size} 種稀有卡</option>
+            </select>
+            <span>每種保留</span>
+            <input type="number" id="rm-guard-card-keep" min="0" max="999" value="${guardCardSplitKeep}" style="width:60px">
+            <span>張（多出 <b>${fmtNum(splitExcess)}</b> 張 / ${splitTypes} 種 · 估 ${fmtNum(splitEstKafra)} 卡普拉）</span>
+          </div>
+          <div class="rm-row" style="gap:4px">
+            <button type="button" class="rm-btn xs" id="rm-guard-split-card-sell" ${splitExcess <= 0 ? "disabled" : ""}>多餘賣出 (${fmtNum(splitExcess)})</button>
+            <button type="button" class="rm-btn xs warn" id="rm-guard-split-card-del" ${splitExcess <= 0 ? "disabled" : ""}>多餘刪除 (${fmtNum(splitExcess)})</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   function renderTransferTab() {
     const hasBackup = !!localStorage.getItem(getBackupStorageKey());
     const autoCount = Object.keys(loadAutoStore()).length;
     return `
       ${renderAuditDetailSection()}
+      ${renderAssetGuardSection()}
       <div class="rm-group">
         <div class="rm-sec">完整存檔匯出／匯入（桌機 ↔ 筆電／手機／平板一鍵搬家）</div>
         <div class="rm-muted">匯出 JSON 包含遊戲完整存檔（角色、裝備、卡片、成就）以及本面板所有「選卡／掛機／金手指」設定，且仍 100% 相容原版遊戲匯入；從本面板匯入會一次全數還原。</div>
@@ -6581,6 +7088,225 @@
       downloadJson(save, "ro-survivors-save-" + stamp + ".json");
       setStatus("已下載完整存檔＋面板設定 JSON（可直接傳至筆電／手機／平板匯入）。");
     });
+
+    // 資產防護閥、6 維保留規則組與手動批次整理事件
+    panelEl.querySelectorAll("[data-guard-chk]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const key = el.dataset.guardChk;
+        saveGuardCfg({ [key]: el.checked });
+        renderPanel();
+      });
+    });
+    panelEl.querySelector("#rm-guard-kafra-cap")?.addEventListener("change", (e) => {
+      saveGuardCfg({ kafraCap: Math.floor(clampNum(e.target.value, 0, 10000000, DEFAULT_GUARD.kafraCap)) });
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-guard-dust-cap")?.addEventListener("change", (e) => {
+      saveGuardCfg({ dustCap: Math.floor(clampNum(e.target.value, 0, 1000000, DEFAULT_GUARD.dustCap)) });
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-guard-norm-card-cap")?.addEventListener("change", (e) => {
+      saveGuardCfg({ normalCardCap: Math.floor(clampNum(e.target.value, 0, 9999, DEFAULT_GUARD.normalCardCap)) });
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-guard-rare-card-cap")?.addEventListener("change", (e) => {
+      saveGuardCfg({ rareCardCap: Math.floor(clampNum(e.target.value, 0, 9999, DEFAULT_GUARD.rareCardCap)) });
+      renderPanel();
+    });
+    panelEl.querySelectorAll("[data-guard-card-act]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        saveGuardCfg({ cardOverflowAction: btn.dataset.guardCardAct === "sell" ? "sell" : "drop" });
+        renderPanel();
+      });
+    });
+    panelEl.querySelectorAll("[data-guard-gear-act]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        saveGuardCfg({ gearAction: btn.dataset.guardGearAct === "delete" ? "delete" : "sell" });
+        renderPanel();
+      });
+    });
+    panelEl.querySelectorAll("[data-guard-qual]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const qid = Number(btn.dataset.guardQual);
+        const cur = new Set(guardCfg.gearSellQualities);
+        if (cur.has(qid)) cur.delete(qid);
+        else cur.add(qid);
+        saveGuardCfg({ gearSellQualities: [...cur].sort((a, b) => a - b) });
+        renderPanel();
+      });
+    });
+    panelEl.querySelector("#rm-guard-max-tier")?.addEventListener("change", (e) => {
+      saveGuardCfg({ gearMaxTier: Math.max(1, Math.min(4, Math.floor(Number(e.target.value) || 3))) });
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-guard-trim-kafra")?.addEventListener("click", () => {
+      const acc = readJson(ACCOUNT_KEY, { inventory: [], cards: {}, kafra: 0, materials: {}, jewels: {}, unlocks: [], dust: 0 });
+      if ((acc.kafra || 0) <= guardCfg.kafraCap) return;
+      snapshotBeforeEdit();
+      acc.kafra = guardCfg.kafraCap;
+      writeSaveJson(ACCOUNT_KEY, acc);
+      markPendingReload("裁切卡普拉", `已將卡普拉點數裁切至封頂上限 ${fmtNum(guardCfg.kafraCap)}。`);
+    });
+    panelEl.querySelector("#rm-guard-trim-dust")?.addEventListener("click", () => {
+      const acc = readJson(ACCOUNT_KEY, { inventory: [], cards: {}, kafra: 0, materials: {}, jewels: {}, unlocks: [], dust: 0 });
+      if ((acc.dust || 0) <= guardCfg.dustCap) return;
+      snapshotBeforeEdit();
+      acc.dust = guardCfg.dustCap;
+      writeSaveJson(ACCOUNT_KEY, acc);
+      markPendingReload("裁切粉塵", `已將粉塵 (Dust) 裁切至封頂上限 ${fmtNum(guardCfg.dustCap)}。`);
+    });
+    panelEl.querySelector("#rm-guard-add-rule")?.addEventListener("click", () => {
+      const next = [...guardCfg.keepRules, normalizeGuardRule({
+        id: "rule_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 5),
+        enabled: true,
+        target: "all",
+        minTier: 4,
+        minQuality: 3,
+        stats: ["int", "dex"],
+      }, guardCfg.keepRules.length)];
+      saveGuardCfg({ keepRules: next });
+      renderPanel();
+    });
+    panelEl.querySelectorAll("[data-rule-del]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const rid = btn.dataset.ruleDel;
+        saveGuardCfg({ keepRules: guardCfg.keepRules.filter((r) => r.id !== rid) });
+        renderPanel();
+      });
+    });
+    const mutateRule = (rid, fn) => {
+      const next = guardCfg.keepRules.map((r) => (r.id === rid ? fn({ ...r, stats: [...r.stats] }) : r));
+      saveGuardCfg({ keepRules: next });
+      renderPanel();
+    };
+    panelEl.querySelectorAll("[data-rule-en]").forEach((chk) => {
+      chk.addEventListener("change", () => mutateRule(chk.dataset.ruleEn, (r) => ({ ...r, enabled: chk.checked })));
+    });
+    panelEl.querySelectorAll("[data-rule-target]").forEach((sel) => {
+      sel.addEventListener("change", () => mutateRule(sel.dataset.ruleTarget, (r) => ({ ...r, target: sel.value })));
+    });
+    panelEl.querySelectorAll("[data-rule-tier]").forEach((sel) => {
+      sel.addEventListener("change", () => mutateRule(sel.dataset.ruleTier, (r) => ({ ...r, minTier: Number(sel.value) || 1 })));
+    });
+    panelEl.querySelectorAll("[data-rule-qual]").forEach((sel) => {
+      sel.addEventListener("change", () => mutateRule(sel.dataset.ruleQual, (r) => ({ ...r, minQuality: Number(sel.value) || 0 })));
+    });
+    panelEl.querySelectorAll("[data-rule-stat]").forEach((chk) => {
+      chk.addEventListener("change", () => {
+        const [rid, sk] = (chk.dataset.ruleStat || "").split(":");
+        if (!rid || !sk) return;
+        mutateRule(rid, (r) => {
+          const set = new Set(r.stats);
+          if (chk.checked) set.add(sk);
+          else set.delete(sk);
+          return { ...r, stats: STAT_KEYS.filter((k) => set.has(k)) };
+        });
+      });
+    });
+
+    const runBatchGearCleanup = (sellMode) => {
+      const chars = readJson(CHARS_KEY, []);
+      const acc = readJson(ACCOUNT_KEY, { inventory: [], cards: {}, kafra: 0, materials: {}, jewels: {}, unlocks: [], dust: 0 });
+      if (!Array.isArray(acc.inventory) || !acc.inventory.length) return;
+      const eqMap = getEquippedUidMap(Array.isArray(chars) ? chars : []);
+      const kept = [];
+      let removed = 0;
+      let earnedKafra = 0;
+      const cosAdd = [];
+      const cosTable = globalThis.__RO_MOD_BRIDGE?.cosmetics || null;
+      for (const it of acc.inventory) {
+        const v = evaluateGearAgainstGuard(it, eqMap, guardCfg);
+        if (v.remove) {
+          removed += 1;
+          if (sellMode) earnedKafra += estimateGearSellPrice(it);
+          if (guardCfg.gearAutoCollectCos && cosTable && cosTable[it.itemId]?.collection) {
+            cosAdd.push(Number(it.itemId));
+          }
+        } else {
+          kept.push(it);
+        }
+      }
+      if (removed <= 0) return;
+      snapshotBeforeEdit();
+      acc.inventory = kept;
+      if (sellMode && earnedKafra > 0) {
+        const prevK = Math.max(0, Math.floor(Number(acc.kafra) || 0));
+        let nextK = prevK + earnedKafra;
+        if (guardCfg.kafraCapEnabled) {
+          const effCap = Math.max(guardCfg.kafraCap, prevK);
+          nextK = Math.min(nextK, effCap);
+        }
+        acc.kafra = nextK;
+      }
+      writeSaveJson(ACCOUNT_KEY, acc);
+      if (cosAdd.length) {
+        const cos = readJson(COS_KEY, { owned: [], worn: {} });
+        const owned = new Set(Array.isArray(cos && cos.owned) ? cos.owned.map(Number).filter(Number.isInteger) : []);
+        let addedCos = 0;
+        for (const id of cosAdd) {
+          if (Number.isInteger(id) && !owned.has(id)) { owned.add(id); addedCos += 1; }
+        }
+        if (addedCos > 0) {
+          writeSaveJson(COS_KEY, { owned: [...owned].sort((a, b) => a - b), worn: (cos && cos.worn && typeof cos.worn === "object") ? cos.worn : {} });
+        }
+      }
+      markPendingReload(
+        sellMode ? "批次賣出裝備" : "批次刪除裝備",
+        `已依規則${sellMode ? "賣出" : "刪除"} ${fmtNum(removed)} 件裸裝（保留 ${fmtNum(kept.length)} 件${sellMode ? `，卡普拉結算為 ${fmtNum(acc.kafra)}` : ""}），可隨時還原備份。`
+      );
+    };
+    panelEl.querySelector("#rm-guard-batch-gear-sell")?.addEventListener("click", () => runBatchGearCleanup(true));
+    panelEl.querySelector("#rm-guard-batch-gear-del")?.addEventListener("click", () => runBatchGearCleanup(false));
+
+    panelEl.querySelector("#rm-guard-card-scope")?.addEventListener("change", (e) => {
+      guardCardSplitScope = e.target.value === "rare" || e.target.value === "normal" ? e.target.value : "all";
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-guard-card-keep")?.addEventListener("change", (e) => {
+      guardCardSplitKeep = Math.floor(clampNum(e.target.value, 0, 999, 4));
+      renderPanel();
+    });
+    const runBatchCardSplit = (sellMode) => {
+      const acc = readJson(ACCOUNT_KEY, { inventory: [], cards: {}, kafra: 0, materials: {}, jewels: {}, unlocks: [], dust: 0 });
+      acc.cards = { ...(acc.cards || {}) };
+      let types = 0;
+      let removed = 0;
+      let earnedKafra = 0;
+      for (const [cidStr, rawVal] of Object.entries(acc.cards)) {
+        const cid = Number(cidStr);
+        const cnt = Math.max(0, Math.floor(Number(rawVal) || 0));
+        const isRare = CLOUD_RARE_CARDS.has(cid);
+        if (guardCardSplitScope === "rare" && !isRare) continue;
+        if (guardCardSplitScope === "normal" && isRare) continue;
+        if (cnt > guardCardSplitKeep) {
+          const diff = cnt - guardCardSplitKeep;
+          types += 1;
+          removed += diff;
+          if (sellMode) earnedKafra += diff * estimateCardSellPrice(cid);
+          if (guardCardSplitKeep > 0) acc.cards[cidStr] = guardCardSplitKeep;
+          else delete acc.cards[cidStr];
+        }
+      }
+      if (removed <= 0) return;
+      snapshotBeforeEdit();
+      if (sellMode && earnedKafra > 0) {
+        const prevK = Math.max(0, Math.floor(Number(acc.kafra) || 0));
+        let nextK = prevK + earnedKafra;
+        if (guardCfg.kafraCapEnabled) {
+          const effCap = Math.max(guardCfg.kafraCap, prevK);
+          nextK = Math.min(nextK, effCap);
+        }
+        acc.kafra = nextK;
+      }
+      pendingCardEdits.clear();
+      writeSaveJson(ACCOUNT_KEY, acc);
+      markPendingReload(
+        sellMode ? "拆分賣出卡片" : "拆分刪除卡片",
+        `已將 ${types} 種卡片各保留 ${guardCardSplitKeep} 張，${sellMode ? "賣出" : "刪除"}多餘 ${fmtNum(removed)} 張${sellMode ? `（卡普拉結算為 ${fmtNum(acc.kafra)}）` : ""}。`
+      );
+    };
+    panelEl.querySelector("#rm-guard-split-card-sell")?.addEventListener("click", () => runBatchCardSplit(true));
+    panelEl.querySelector("#rm-guard-split-card-del")?.addEventListener("click", () => runBatchCardSplit(false));
     const fileInp = panelEl.querySelector("#rm-import-file");
     panelEl.querySelector("#rm-import-json")?.addEventListener("click", () => fileInp?.click());
     fileInp?.addEventListener("change", async () => {
