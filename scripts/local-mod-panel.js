@@ -1083,6 +1083,11 @@
     bossTargetModes: "both",
     bossTargetMvp: "all",
     bossMvpPriority: true,
+    bossPostMoveMode: "chase",
+    bossPotionTarget: 4,
+    bossWarmupRange: 320,
+    bossWarmupSec: 120,
+    bossWarmupLevel: 30,
     bossPickupRadius: 360,
     bossReenterOnDeath: true,
     bossMaxReentries: 3,
@@ -1106,6 +1111,7 @@
       const gwMoveStyle = raw.gwMoveStyle === "melee" ? "melee" : "range";
       const bossSchedMode = raw.bossSchedMode === "wait_only" ? "wait_only" : "interrupt";
       const bossTargetModes = raw.bossTargetModes === "world" || raw.bossTargetModes === "dungeon" ? raw.bossTargetModes : "both";
+      const bossPostMoveMode = raw.bossPostMoveMode === "stand" || raw.bossPostMoveMode === "kite" || raw.bossPostMoveMode === "inherit" ? raw.bossPostMoveMode : "chase";
       return {
         stageId: typeof raw.stageId === "string" ? raw.stageId : "",
         pace,
@@ -1126,6 +1132,11 @@
         bossTargetModes,
         bossTargetMvp: typeof raw.bossTargetMvp === "string" && raw.bossTargetMvp ? raw.bossTargetMvp : "all",
         bossMvpPriority: raw.bossMvpPriority !== false,
+        bossPostMoveMode,
+        bossPotionTarget: Math.floor(clampNum(raw.bossPotionTarget, 0, 10, 4)),
+        bossWarmupRange: Math.round(clampNum(raw.bossWarmupRange, 160, 600, 320)),
+        bossWarmupSec: Math.floor(clampNum(raw.bossWarmupSec, 0, 600, 120)),
+        bossWarmupLevel: Math.floor(clampNum(raw.bossWarmupLevel, 0, 150, 30)),
         bossPickupRadius: Math.round(clampNum(raw.bossPickupRadius, 150, 900, 360)),
         bossReenterOnDeath: raw.bossReenterOnDeath !== false,
         bossMaxReentries: Math.floor(clampNum(raw.bossMaxReentries, 1, 10, 3)),
@@ -3053,6 +3064,39 @@
     let wantPickup = null;
 
     const isBossFight = !!(game.wbRun || (farmRuntime.running && farmRuntime.boss && farmRuntime.boss.inBossRun));
+    let potCount = 0;
+    if (isBossFight) {
+      try {
+        const potSlot = game.runItems && game.runItems.slots && typeof game.runItems.slots.get === "function"
+          ? game.runItems.slots.get("potion")
+          : null;
+        if (potSlot && potSlot.item === "p_pickup" && Array.isArray(potSlot.vals)) {
+          potCount = potSlot.vals.length;
+        }
+      } catch {}
+    }
+    const potTarget = Math.floor(clampNum(farmCfg.bossPotionTarget, 0, 10, 4));
+    const runSec = Number(game.time) || 0;
+    const runLv = Number(game.level) || 1;
+    const hitPotion = potTarget <= 0 || potCount >= potTarget;
+    const hitWarmupTime = farmCfg.bossWarmupSec > 0 && runSec >= farmCfg.bossWarmupSec;
+    const hitWarmupLv = farmCfg.bossWarmupLevel > 0 && runLv >= farmCfg.bossWarmupLevel;
+    const inBossWarmup = isBossFight && farmCfg.bossMvpPriority && !hitPotion && !hitWarmupTime && !hitWarmupLv;
+    const bossWarmupR = Math.round(clampNum(farmCfg.bossWarmupRange, 160, 600, 320));
+    const bossPostMove = farmCfg.bossPostMoveMode === "inherit" ? farmCfg.moveMode : (farmCfg.bossPostMoveMode || "chase");
+
+    if (isBossFight && farmCfg.bossMvpPriority && farmRuntime.phase === "playing") {
+      const bTitle = farmRuntime.boss.activeTitle || (game.wbRun && game.wbRun.mode === "world" ? "世界王" : "副本王");
+      if (inBossWarmup) {
+        farmRuntime.phaseNote = `攻略 ${bTitle} · 邊打邊發育（採集藥水 ${potCount}/${potTarget} · Lv.${runLv}）`;
+      } else {
+        const doneTag = hitPotion
+          ? (potTarget > 0 ? `採集藥水 ${potCount}/${potTarget}` : "直衝輸出")
+          : (hitWarmupLv ? `Lv.${runLv} 保底` : `${Math.floor(runSec)}s 保底`);
+        farmRuntime.phaseNote = `攻略 ${bTitle} · 全力輸出（${doneTag}）`;
+      }
+    }
+
     let mvpTarget = null;
     if (isBossFight && farmCfg.bossMvpPriority && enemies.length) {
       let bestMvpD = Infinity;
@@ -3076,7 +3120,7 @@
 
     // 0. 偵測全場高優先特殊目標（高難度修飾詞：薩滿施法者／薩滿圖騰／狗頭人旗幟；打王優先 MVP 時不干擾）
     let specialTarget = null;
-    if (!mvpTarget && farmCfg.prioritizeT3Objects && enemies.length) {
+    if (!mvpTarget && !inBossWarmup && farmCfg.prioritizeT3Objects && enemies.length) {
       let bestSpecialScore = -1e12;
       for (let i = 0; i < enemies.length; i++) {
         const en = enemies[i];
@@ -3093,7 +3137,7 @@
       }
     }
 
-    // 1. 優先撿取重要掉落物與開得起的寶箱（打王時依 bossPickupRadius 收窄半徑避免跑太遠掉 DPS）
+    // 1. 優先撿取重要掉落物與開得起的寶箱（打王前期快衝寶箱與磁鐵，鑽地空檔全圖搶發育；後期收窄半徑衝 DPS）
     if (farmCfg.pickupPriority && pickups.length) {
       let hasLockedChest = false;
       if (!canAffordChest) {
@@ -3103,22 +3147,40 @@
         }
       }
       const bossPickR = clampNum(farmCfg.bossPickupRadius, 150, 900, 360);
-      const maxPickupDist = mvpTarget ? bossPickR : (specialTarget ? 340 : 1400);
+      const baseMaxDist = mvpTarget ? bossPickR : (inBossWarmup ? 850 : (specialTarget ? 340 : 1400));
+      const chestMagnetBoostR = inBossWarmup ? Math.max(bossPickR, mvpTarget ? 650 : 850) : baseMaxDist;
       let bestScore = -1e12;
       for (let i = 0; i < pickups.length; i++) {
         const pk = pickups[i];
         if (!pk || pk.dead || pk.kind === "mystery" || isFarmPickupSkipped(pk, now)) continue;
         let basePrio = 0;
-        if (pk.kind === "card" || pk.kind === "egg" || pk.kind === "loot" || pk.kind === "ball" || pk.kind === "drop") basePrio = 5000;
-        else if (pk.kind === "chest" && canAffordChest) basePrio = 4600;
-        else if (pk.kind === "magnet") basePrio = 4200;
-        else if (pk.kind === "meat" && lowHp) basePrio = 4400;
-        else if (pk.kind === "zeny" && hasLockedChest && !specialTarget && !mvpTarget) basePrio = 2600;
-        else continue;
+        let allowDist = baseMaxDist;
+        if (pk.kind === "card" || pk.kind === "egg" || pk.kind === "loot" || pk.kind === "ball" || pk.kind === "drop") {
+          basePrio = 5000;
+        } else if (pk.kind === "chest" && canAffordChest) {
+          basePrio = inBossWarmup ? 5200 : 4600;
+          allowDist = chestMagnetBoostR;
+        } else if (pk.kind === "magnet") {
+          basePrio = inBossWarmup ? 5150 : 4200;
+          allowDist = chestMagnetBoostR;
+        } else if (pk.kind === "meat" && lowHp) {
+          basePrio = 4400;
+        } else if (pk.kind === "zeny" && hasLockedChest && !specialTarget) {
+          if (mvpTarget) {
+            if (!inBossWarmup) continue;
+            if (Math.hypot(pk.x - mvpTarget.x, pk.y - mvpTarget.y) > bossWarmupR) continue;
+            basePrio = 3000;
+            allowDist = Math.max(bossWarmupR + 180, bossPickR);
+          } else {
+            basePrio = 2600;
+          }
+        } else {
+          continue;
+        }
         const dx = pk.x - px;
         const dy = pk.y - py;
         const dist = Math.hypot(dx, dy);
-        if (dist > maxPickupDist) continue;
+        if (dist > allowDist) continue;
         let wallPenalty = 0;
         if (hasLineClear && !walk.lineClear(px, py, pk.x, pk.y)) {
           wallPenalty = 380;
@@ -3159,52 +3221,71 @@
     }
 
     // 2. 無重要掉落物時，依走位模式尋怪或吸經驗球（隔牆經驗球降權並套用黑名單）
-    const pickBestGem = (maxD, anchorX, anchorY, maxFromAnchor) => {
+    const pickBestGem = (maxD, anchorX, anchorY, maxFromAnchor, anchorWeight = 0) => {
       if (!farmCfg.pickupGems || !pickups.length) return null;
       let bestGem = null;
-      let bestScore = maxD;
+      let bestScore = Infinity;
       for (let i = 0; i < pickups.length; i++) {
         const pk = pickups[i];
         if (!pk || pk.dead || !isGemLike(pk.kind) || isFarmPickupSkipped(pk, now)) continue;
         const d = Math.hypot(pk.x - px, pk.y - py);
         if (d <= 14 || d >= maxD) continue;
-        if (maxFromAnchor > 0 && Math.hypot(pk.x - anchorX, pk.y - anchorY) > maxFromAnchor) continue;
-        const effD = hasLineClear && !walk.lineClear(px, py, pk.x, pk.y) ? d + 280 : d;
+        let dAnchor = 0;
+        if (maxFromAnchor > 0) {
+          dAnchor = Math.hypot(pk.x - anchorX, pk.y - anchorY);
+          if (dAnchor > maxFromAnchor) continue;
+        }
+        const effD = d + dAnchor * anchorWeight + (hasLineClear && !walk.lineClear(px, py, pk.x, pk.y) ? 280 : 0);
         if (effD < bestScore) { bestScore = effD; bestGem = pk; }
       }
       return bestGem;
     };
 
-    // 2A. 打王專屬：MVP 絕對最優先鎖定，維持最佳輸出距離且不為遠處小怪跑開
+    // 2A. 打王兩階段 AI：
+    //   - 前期（採集藥水未滿且未達保底）：在王的技能輸出圈（bossWarmupR）內「邊打王邊吃經驗球」，絕不躲王、絕不跑遠斷輸出；王鑽地空檔自動擴大至 850px 狂掃經驗球！
+    //   - 後期（採集藥水達標或觸發保底）：專心依 bossPostMove（預設貼王，可切換站樁／風箏／沿用）全力灌傷害衝排名！
     if (!wantTarget && mvpTarget) {
       const kiteR = farmCfg.kiteRange || 170;
-      if (farmCfg.moveMode === "stand") {
-        const g = pickBestGem(160, mvpTarget.x, mvpTarget.y, 260);
-        if (g) { wantTarget = { x: g.x, y: g.y }; wantPickup = g; }
-      } else if (farmCfg.moveMode === "kite") {
-        if (mvpTarget.dist > kiteR * 1.2) {
+      if (inBossWarmup) {
+        // 先掃「以王為中心、技能持續打得到王」輸出圈內的經驗球（順路且靠近王者優先）
+        const g = pickBestGem(bossWarmupR * 2 + 120, mvpTarget.x, mvpTarget.y, bossWarmupR, 0.35);
+        if (g) {
+          wantTarget = { x: g.x, y: g.y };
+          wantPickup = g;
+        } else if (mvpTarget.dist > 56) {
+          // 圈內經驗球吃乾淨 → 立刻貼回王身側壓滿輸出（不躲王）
           wantTarget = { x: mvpTarget.x, y: mvpTarget.y };
-        } else if (mvpTarget.dist < Math.max(76, kiteR * 0.68)) {
+        } else {
+          const ang = Math.atan2(py - mvpTarget.y, px - mvpTarget.x) + 0.55;
+          wantTarget = { x: mvpTarget.x + Math.cos(ang) * 46, y: mvpTarget.y + Math.sin(ang) * 46 };
+        }
+      } else if (bossPostMove === "stand") {
+        // 成型原地站樁：只在伸手可及（140px）才微調吸球，其餘 100% 站樁輸出
+        const g = pickBestGem(140, mvpTarget.x, mvpTarget.y, 240);
+        if (g) { wantTarget = { x: g.x, y: g.y }; wantPickup = g; }
+      } else if (bossPostMove === "kite") {
+        if (mvpTarget.dist > kiteR * 1.18) {
+          wantTarget = { x: mvpTarget.x, y: mvpTarget.y };
+        } else if (mvpTarget.dist < Math.max(76, kiteR * 0.65)) {
           const ang = Math.atan2(py - mvpTarget.y, px - mvpTarget.x);
           wantTarget = { x: mvpTarget.x + Math.cos(ang) * kiteR, y: mvpTarget.y + Math.sin(ang) * kiteR };
         } else {
-          const g = pickBestGem(240, mvpTarget.x, mvpTarget.y, kiteR * 1.35);
-          if (g) {
-            wantTarget = { x: g.x, y: g.y };
-            wantPickup = g;
-          } else {
-            const ang = Math.atan2(py - mvpTarget.y, px - mvpTarget.x) + 0.38;
-            wantTarget = { x: mvpTarget.x + Math.cos(ang) * kiteR, y: mvpTarget.y + Math.sin(ang) * kiteR };
-          }
+          const ang = Math.atan2(py - mvpTarget.y, px - mvpTarget.x) + 0.38;
+          wantTarget = { x: mvpTarget.x + Math.cos(ang) * kiteR, y: mvpTarget.y + Math.sin(ang) * kiteR };
         }
       } else {
-        if (mvpTarget.dist > 58) {
+        // 預設貼王輸出（chase）：緊貼 MVP 46~56px，近距與範圍技能全吃滿
+        if (mvpTarget.dist > 56) {
           wantTarget = { x: mvpTarget.x, y: mvpTarget.y };
         } else {
           const ang = Math.atan2(py - mvpTarget.y, px - mvpTarget.x) + 0.58;
           wantTarget = { x: mvpTarget.x + Math.cos(ang) * 46, y: mvpTarget.y + Math.sin(ang) * 46 };
         }
       }
+    } else if (!wantTarget && inBossWarmup) {
+      // 王剛好鑽地隱藏的空檔 → 立刻放開半徑 850px 全力掃經驗球搶等級！
+      const g = pickBestGem(850);
+      if (g) { wantTarget = { x: g.x, y: g.y }; wantPickup = g; }
     }
 
     if (!wantTarget) {
@@ -6309,7 +6390,24 @@
             ${bossCatalog.mvps.map((m) => `<option value="${esc(m.id)}" ${farmCfg.bossTargetMvp === m.id ? "selected" : ""}>僅打：${esc(m.name)}</option>`).join("")}
           </select>
         </div>
-        <label class="rm-chk"><input type="checkbox" data-farm-chk="bossMvpPriority" ${farmCfg.bossMvpPriority ? "checked" : ""}> 場內以 <b>MVP 為最優先打擊對象</b>（收窄撿寶距離避免跑太遠掉 DPS，持續鎖定王輸出）</label>
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="bossMvpPriority" ${farmCfg.bossMvpPriority ? "checked" : ""}> 場內以 <b>MVP 為最優先打擊對象</b>（前期邊打王邊掃球開箱，達標自動切全力輸出）</label>
+        <div class="rm-row">
+          <span>成型後打王走位</span>
+          <div class="rm-row" style="gap:4px;flex-wrap:wrap">
+            <button type="button" class="rm-btn xs ${farmCfg.bossPostMoveMode === "chase" ? "" : "sub"}" data-boss-post-move="chase">貼王輸出（預設）</button>
+            <button type="button" class="rm-btn xs ${farmCfg.bossPostMoveMode === "stand" ? "" : "sub"}" data-boss-post-move="stand">原地站樁</button>
+            <button type="button" class="rm-btn xs ${farmCfg.bossPostMoveMode === "kite" ? "" : "sub"}" data-boss-post-move="kite">繞王風箏</button>
+            <button type="button" class="rm-btn xs ${farmCfg.bossPostMoveMode === "inherit" ? "" : "sub"}" data-boss-post-move="inherit">沿用一般走位</button>
+          </div>
+        </div>
+        <div class="rm-row" style="flex-wrap:wrap;gap:8px">
+          <label class="rm-row" style="gap:6px">目標採集藥水<input type="number" id="rm-farm-boss-pot" min="0" max="10" value="${farmCfg.bossPotionTarget}" style="width:52px">瓶</label>
+          <label class="rm-row" style="gap:6px">王旁掃球圈<input type="number" id="rm-farm-boss-warmr" min="160" max="600" step="20" value="${farmCfg.bossWarmupRange}" style="width:64px">px</label>
+          <label class="rm-row" style="gap:6px">保底時間<input type="number" id="rm-farm-boss-warmsec" min="0" max="600" step="10" value="${farmCfg.bossWarmupSec}" style="width:62px">秒</label>
+          <label class="rm-row" style="gap:6px">保底等級<input type="number" id="rm-farm-boss-warmlv" min="0" max="150" value="${farmCfg.bossWarmupLevel}" style="width:58px">級</label>
+        </div>
+        <div class="rm-muted">前期邊打邊發育（不躲王）：在王周圍 ${farmCfg.bossWarmupRange}px 技能輸出圈內掃經驗球，同時搶開寶箱／磁鐵；王鑽地空檔自動擴大至 850px 狂吃球衝等。採集藥水達 ${farmCfg.bossPotionTarget} 瓶，或達保底時間／等級後自動切為全力輸出（設 0 瓶可略過前期）。</div>
+        ${farmCfg.bossPotionTarget > 0 && plan && plan.chests && plan.chests.potion && plan.chests.potion.item && plan.chests.potion.item !== "p_pickup" ? `<div class="rm-warn-box">提示：此角色在「自動選卡」的寶箱藥水欄目前不是設為「採集藥水」，開箱不會自動抽採集藥水，屆時將改由保底時間（${farmCfg.bossWarmupSec}秒）／保底等級（Lv.${farmCfg.bossWarmupLevel}）切換全力輸出。</div>` : ""}
         <label class="rm-chk"><input type="checkbox" data-farm-chk="bossReenterOnDeath" ${farmCfg.bossReenterOnDeath ? "checked" : ""}> 意外陣亡或單場時間到、且王還沒倒時<b>自動重進續打</b>（保住參與獎與前 5 名貢獻獎）</label>
         <div class="rm-row" style="flex-wrap:wrap;gap:8px">
           <label class="rm-row" style="gap:6px">單場最多重進<input type="number" id="rm-farm-boss-reentries" min="1" max="10" value="${farmCfg.bossMaxReentries}" style="width:58px">次</label>
@@ -7006,6 +7104,29 @@
       if (farmRuntime.running && farmCfg.bossSchedEnabled && !farmRuntime.boss.inBossRun) {
         void pollBossScheduleNow(false);
       }
+      renderPanel();
+    });
+    panelEl.querySelectorAll("[data-boss-post-move]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const v = btn.dataset.bossPostMove;
+        saveFarmCfg({ bossPostMoveMode: v === "stand" || v === "kite" || v === "inherit" ? v : "chase" });
+        renderPanel();
+      });
+    });
+    panelEl.querySelector("#rm-farm-boss-pot")?.addEventListener("change", (e) => {
+      saveFarmCfg({ bossPotionTarget: Math.floor(clampNum(e.target.value, 0, 10, 4)) });
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-farm-boss-warmr")?.addEventListener("change", (e) => {
+      saveFarmCfg({ bossWarmupRange: Math.round(clampNum(e.target.value, 160, 600, 320)) });
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-farm-boss-warmsec")?.addEventListener("change", (e) => {
+      saveFarmCfg({ bossWarmupSec: Math.floor(clampNum(e.target.value, 0, 600, 120)) });
+      renderPanel();
+    });
+    panelEl.querySelector("#rm-farm-boss-warmlv")?.addEventListener("change", (e) => {
+      saveFarmCfg({ bossWarmupLevel: Math.floor(clampNum(e.target.value, 0, 150, 30)) });
       renderPanel();
     });
     panelEl.querySelector("#rm-farm-boss-reentries")?.addEventListener("change", (e) => {
