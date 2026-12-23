@@ -1149,6 +1149,9 @@
     lastAiTickAt: 0,
     detourSign: 1,
     stuck: { x: 0, y: 0, at: 0, detourUntil: 0, tx: 0, ty: 0 },
+    skipPickups: new WeakMap(),
+    pickupTrack: { ref: null, startedAt: 0, bestDist: Infinity, lastProgressAt: 0, stuckHits: 0 },
+    navCache: { tx: 0, ty: 0, at: 0 },
     restartTimer: 0,
     worker: null,
     workerUrl: "",
@@ -2362,6 +2365,79 @@
     applyGuildWarPath(game, want.x, want.y);
   }
 
+  function isFarmPickupSkipped(pk, now) {
+    if (!pk) return true;
+    const until = farmRuntime.skipPickups.get(pk);
+    return !!(until && until > now);
+  }
+
+  function skipFarmPickup(pk, now, ms) {
+    if (!pk) return;
+    farmRuntime.skipPickups.set(pk, now + ms);
+    if (farmRuntime.pickupTrack.ref === pk) {
+      farmRuntime.pickupTrack = { ref: null, startedAt: 0, bestDist: Infinity, lastProgressAt: 0, stuckHits: 0 };
+    }
+    farmRuntime.navCache.at = 0;
+  }
+
+  function computeFarmNavPath(game, px, py, tx, ty, strictReach) {
+    const walk = game && game.walk;
+    if (!walk) return [{ x: tx, y: ty }];
+    let nx = tx;
+    let ny = ty;
+    try {
+      if (typeof walk.nearestWalkable === "function") {
+        [nx, ny] = walk.nearestWalkable(tx, ty);
+        // 掉落物若校正落點與原位置落差過大（掉進厚牆／隔間死角），判定不可達
+        if (strictReach && Math.hypot(nx - tx, ny - ty) > 95) return null;
+      }
+      if (typeof walk.lineClear === "function" && walk.lineClear(px, py, nx, ny)) {
+        return [{ x: nx, y: ny }];
+      }
+      if (typeof walk.route === "function") {
+        const legs = walk.route(px, py, nx, ny);
+        if (legs && legs.length && Array.isArray(legs[0]) && legs[0].length) {
+          return legs[0];
+        }
+      }
+      if (typeof walk.pathTo === "function") {
+        const p = walk.pathTo(px, py, nx, ny);
+        if (Array.isArray(p) && p.length) return p;
+      }
+      return null;
+    } catch {
+      return [{ x: tx, y: ty }];
+    }
+  }
+
+  function pickEscapeWaypoint(game, px, py, wantX, wantY) {
+    const walk = game && game.walk;
+    const baseAng = Math.atan2(wantY - py, wantX - px);
+    const sign = farmRuntime.detourSign;
+    farmRuntime.detourSign *= -1;
+    const offsets = [0.45, -0.45, 0.7, -0.7, 0.9, -0.9, 1.0].map((k) => k * Math.PI * sign);
+    const dists = [135, 95, 65];
+    if (walk && typeof walk.walkable === "function") {
+      for (const angOff of offsets) {
+        const ang = baseAng + angOff;
+        for (const r of dists) {
+          const cx = px + Math.cos(ang) * r;
+          const cy = py + Math.sin(ang) * r;
+          if (!walk.walkable(cx, cy)) continue;
+          if (typeof walk.lineClear === "function" && !walk.lineClear(px, py, cx, cy)) continue;
+          return { x: cx, y: cy };
+        }
+      }
+      if (typeof walk.nearestWalkable === "function") {
+        const ang = baseAng + Math.PI * 0.65 * sign;
+        const [nx, ny] = walk.nearestWalkable(px + Math.cos(ang) * 120, py + Math.sin(ang) * 120);
+        return { x: nx, y: ny };
+      }
+    }
+    const turnAng = baseAng + Math.PI * 0.55 * sign;
+    return { x: px + Math.cos(turnAng) * 130, y: py + Math.sin(turnAng) * 130 };
+  }
+
   function tickAutoFarm(game) {
     if (game && game.guildWar) {
       tickGuildWarAssist(game);
@@ -2377,9 +2453,13 @@
     const px = game.player.x;
     const py = game.player.y;
     const st = farmRuntime.stuck;
+    const walk = game.walk || null;
+    const hasLineClear = !!(walk && typeof walk.lineClear === "function");
 
     if (st.detourUntil > now) {
-      game.movePath = [{ x: st.tx, y: st.ty }];
+      if (!Array.isArray(game.movePath) || !game.movePath.length) {
+        game.movePath = [{ x: st.tx, y: st.ty }];
+      }
       return;
     }
 
@@ -2390,9 +2470,10 @@
     const lowHp = curHp < maxHp * 0.7;
     const chestCost = typeof game.chestCost === "function" ? game.chestCost() : 999999;
     const canAffordChest = (game.zeny || 0) >= chestCost;
+    const isGemLike = (k) => k === "gem" || k === "gem_blue" || k === "gem_yellow" || k === "gem_red" || k === "zeny";
 
     let wantTarget = null;
-    let usePathfinding = false;
+    let wantPickup = null;
 
     const T3_PRIORITY_LABELS = {
       t3_caster: "薩滿施法者",
@@ -2410,7 +2491,6 @@
         const eid = en.def && en.def.id;
         if (!eid || !T3_PRIORITY_LABELS[eid]) continue;
         const d = Math.hypot(en.x - px, en.y - py);
-        // 施法者持續全圖丟技威脅最高，距離相近時優先清施法者，再拆圖騰／旗幟
         const prioBonus = eid === "t3_caster" ? 220 : (eid === "t3_totem" ? 120 : 80);
         const sc = prioBonus - d;
         if (sc > bestSpecialScore) {
@@ -2420,20 +2500,20 @@
       }
     }
 
-    // 1. 優先撿取重要掉落物與開得起的寶箱（若場上有圖騰／施法者，只先撿 340px 內近處掉寶避免放著不拆）
+    // 1. 優先撿取重要掉落物與開得起的寶箱（略過已知不可達黑名單，且隔牆物件降權）
     if (farmCfg.pickupPriority && pickups.length) {
       let hasLockedChest = false;
       if (!canAffordChest) {
         for (let i = 0; i < pickups.length; i++) {
           const pk = pickups[i];
-          if (pk && !pk.dead && pk.kind === "chest") { hasLockedChest = true; break; }
+          if (pk && !pk.dead && pk.kind === "chest" && !isFarmPickupSkipped(pk, now)) { hasLockedChest = true; break; }
         }
       }
       const maxPickupDist = specialTarget ? 340 : 1400;
       let bestScore = -1e12;
       for (let i = 0; i < pickups.length; i++) {
         const pk = pickups[i];
-        if (!pk || pk.dead || pk.kind === "mystery") continue;
+        if (!pk || pk.dead || pk.kind === "mystery" || isFarmPickupSkipped(pk, now)) continue;
         let basePrio = 0;
         if (pk.kind === "card" || pk.kind === "egg" || pk.kind === "loot" || pk.kind === "ball" || pk.kind === "drop") basePrio = 5000;
         else if (pk.kind === "chest" && canAffordChest) basePrio = 4600;
@@ -2445,35 +2525,36 @@
         const dy = pk.y - py;
         const dist = Math.hypot(dx, dy);
         if (dist > maxPickupDist) continue;
-        const sc = basePrio - dist;
+        let wallPenalty = 0;
+        if (hasLineClear && !walk.lineClear(px, py, pk.x, pk.y)) {
+          wallPenalty = 380;
+        }
+        const sc = basePrio - dist - wallPenalty;
         if (sc > bestScore) {
           bestScore = sc;
           wantTarget = { x: pk.x, y: pk.y };
+          wantPickup = pk;
         }
       }
     }
 
-    // 1.5. 優先奔赴並擊殺場上的薩滿施法者／薩滿圖騰／部落旗幟（支援長距離避牆尋路）
+    // 1.5. 優先奔赴並擊殺場上的薩滿施法者／薩滿圖騰／部落旗幟
     if (!wantTarget && specialTarget) {
       farmRuntime.phaseNote = `優先清除：${specialTarget.label}（距 ${Math.round(specialTarget.dist)}）`;
       if (farmCfg.moveMode === "kite") {
         const targetRange = Math.min(farmCfg.kiteRange || 170, 165);
         if (specialTarget.dist > targetRange + 22) {
           wantTarget = { x: specialTarget.x, y: specialTarget.y };
-          usePathfinding = specialTarget.dist > 110;
         } else if (specialTarget.dist < 68) {
           const ang = Math.atan2(py - specialTarget.y, px - specialTarget.x);
           wantTarget = { x: specialTarget.x + Math.cos(ang) * 95, y: specialTarget.y + Math.sin(ang) * 95 };
         } else {
-          // 保持在施法者／圖騰穩定射程內小幅環繞，閃避腳下法陣同時穩定輸出
           const ang = Math.atan2(py - specialTarget.y, px - specialTarget.x) + 0.45;
           wantTarget = { x: specialTarget.x + Math.cos(ang) * targetRange, y: specialTarget.y + Math.sin(ang) * targetRange };
         }
       } else {
-        // chase 與 stand 均直接貼身清除，確保單體與近戰技能確實命中圖騰／施法者
         if (specialTarget.dist > 44) {
           wantTarget = { x: specialTarget.x, y: specialTarget.y };
-          usePathfinding = specialTarget.dist > 110;
         } else {
           const ang = Math.atan2(py - specialTarget.y, px - specialTarget.x) + 0.65;
           wantTarget = { x: specialTarget.x + Math.cos(ang) * 36, y: specialTarget.y + Math.sin(ang) * 36 };
@@ -2483,7 +2564,22 @@
       farmRuntime.phaseNote = `掛機中 · 第 ${farmRuntime.runsDone + 1} 場`;
     }
 
-    // 2. 無重要掉落物時，依走位模式尋怪或吸經驗球
+    // 2. 無重要掉落物時，依走位模式尋怪或吸經驗球（隔牆經驗球降權並套用黑名單）
+    const pickBestGem = (maxD) => {
+      if (!farmCfg.pickupGems || !pickups.length) return null;
+      let bestGem = null;
+      let bestScore = maxD;
+      for (let i = 0; i < pickups.length; i++) {
+        const pk = pickups[i];
+        if (!pk || pk.dead || !isGemLike(pk.kind) || isFarmPickupSkipped(pk, now)) continue;
+        const d = Math.hypot(pk.x - px, pk.y - py);
+        if (d <= 14 || d >= maxD) continue;
+        const effD = hasLineClear && !walk.lineClear(px, py, pk.x, pk.y) ? d + 280 : d;
+        if (effD < bestScore) { bestScore = effD; bestGem = pk; }
+      }
+      return bestGem;
+    };
+
     if (!wantTarget) {
       let nearest = null;
       let nearestDist = Infinity;
@@ -2498,7 +2594,8 @@
         const dx = en.x - px;
         const dy = en.y - py;
         const d = Math.hypot(dx, dy);
-        const effD = en.def && en.def.boss ? d * 0.8 : d;
+        let effD = en.def && en.def.boss ? d * 0.8 : d;
+        if (hasLineClear && d < 650 && !walk.lineClear(px, py, en.x, en.y)) effD += 220;
         if (effD < nearestDist) {
           nearestDist = effD;
           nearest = { x: en.x, y: en.y, dist: d };
@@ -2512,36 +2609,19 @@
       }
 
       if (farmCfg.moveMode === "stand") {
-        if (farmCfg.pickupGems && pickups.length) {
-          let bestGem = null;
-          let bestD = 180;
-          for (let i = 0; i < pickups.length; i++) {
-            const pk = pickups[i];
-            if (!pk || pk.dead || (pk.kind !== "gem" && pk.kind !== "zeny")) continue;
-            const d = Math.hypot(pk.x - px, pk.y - py);
-            if (d > 14 && d < bestD) { bestD = d; bestGem = pk; }
-          }
-          if (bestGem) wantTarget = { x: bestGem.x, y: bestGem.y };
-        }
+        const g = pickBestGem(180);
+        if (g) { wantTarget = { x: g.x, y: g.y }; wantPickup = g; }
       } else if (farmCfg.moveMode === "kite") {
         if (nearest && nearest.dist < kiteR * 0.78 && threatCount > 0) {
           const mag = Math.hypot(threatX, threatY) || 1;
           wantTarget = { x: px - (threatX / mag) * 120, y: py - (threatY / mag) * 120 };
         } else if (nearest && nearest.dist > kiteR * 1.35) {
           wantTarget = { x: nearest.x, y: nearest.y };
-        } else if (farmCfg.pickupGems && pickups.length) {
-          let bestGem = null;
-          let bestD = 420;
-          for (let i = 0; i < pickups.length; i++) {
-            const pk = pickups[i];
-            if (!pk || pk.dead || (pk.kind !== "gem" && pk.kind !== "zeny")) continue;
-            const d = Math.hypot(pk.x - px, pk.y - py);
-            if (d > 14 && d < bestD) { bestD = d; bestGem = pk; }
-          }
-          if (bestGem) wantTarget = { x: bestGem.x, y: bestGem.y };
+        } else {
+          const g = pickBestGem(420);
+          if (g) { wantTarget = { x: g.x, y: g.y }; wantPickup = g; }
         }
       } else {
-        // chase：主動貼怪，空檔吸經驗球
         if (nearest) {
           if (nearest.dist > 52) {
             wantTarget = { x: nearest.x, y: nearest.y };
@@ -2549,16 +2629,9 @@
             const ang = Math.atan2(py - nearest.y, px - nearest.x) + 0.65;
             wantTarget = { x: nearest.x + Math.cos(ang) * 44, y: nearest.y + Math.sin(ang) * 44 };
           }
-        } else if (farmCfg.pickupGems && pickups.length) {
-          let bestGem = null;
-          let bestD = 600;
-          for (let i = 0; i < pickups.length; i++) {
-            const pk = pickups[i];
-            if (!pk || pk.dead || (pk.kind !== "gem" && pk.kind !== "zeny")) continue;
-            const d = Math.hypot(pk.x - px, pk.y - py);
-            if (d > 14 && d < bestD) { bestD = d; bestGem = pk; }
-          }
-          if (bestGem) wantTarget = { x: bestGem.x, y: bestGem.y };
+        } else {
+          const g = pickBestGem(600);
+          if (g) { wantTarget = { x: g.x, y: g.y }; wantPickup = g; }
         }
       }
     }
@@ -2566,51 +2639,75 @@
     if (!wantTarget) {
       game.movePath = null;
       st.at = 0;
+      farmRuntime.pickupTrack = { ref: null, startedAt: 0, bestDist: Infinity, lastProgressAt: 0, stuckHits: 0 };
       return;
     }
 
-    // 防卡牆檢測：連續 0.9 秒意圖移動但幾乎沒位移時，側向繞行 0.7 秒
+    // 3. 追蹤目前撿寶目標：超過 3.6 秒無實質逼近直接暫時略過，防止死磕撿不到的掉落物
+    const pt = farmRuntime.pickupTrack;
+    if (wantPickup) {
+      const curD = Math.hypot(wantPickup.x - px, wantPickup.y - py);
+      if (pt.ref !== wantPickup) {
+        farmRuntime.pickupTrack = { ref: wantPickup, startedAt: now, bestDist: curD, lastProgressAt: now, stuckHits: 0 };
+      } else {
+        if (curD < pt.bestDist - 22) {
+          pt.bestDist = curD;
+          pt.lastProgressAt = now;
+        }
+        if (now - pt.lastProgressAt > 3600 || now - pt.startedAt > 9000) {
+          skipFarmPickup(wantPickup, now, isGemLike(wantPickup.kind) ? 15000 : 20000);
+          game.movePath = null;
+          return;
+        }
+      }
+    } else if (pt.ref) {
+      farmRuntime.pickupTrack = { ref: null, startedAt: 0, bestDist: Infinity, lastProgressAt: 0, stuckHits: 0 };
+    }
+
+    // 4. 防卡牆檢測：每 0.75 秒檢查位移，若卡死則挑真正可行走的空曠方向脫困，並累計撿寶卡牆次數
     if (!st.at) {
       st.x = px; st.y = py; st.at = now;
-    } else if (now - st.at > 900) {
+    } else if (now - st.at > 750) {
       const moved = Math.hypot(px - st.x, py - st.y);
       st.x = px; st.y = py; st.at = now;
       if (moved < 8) {
-        const baseAng = Math.atan2(wantTarget.y - py, wantTarget.x - px);
-        const turnAng = baseAng + (Math.PI * 0.55) * farmRuntime.detourSign;
-        farmRuntime.detourSign *= -1;
-        st.tx = px + Math.cos(turnAng) * 130;
-        st.ty = py + Math.sin(turnAng) * 130;
-        st.detourUntil = now + 700;
-        game.movePath = [{ x: st.tx, y: st.ty }];
+        if (wantPickup && farmRuntime.pickupTrack.ref === wantPickup) {
+          farmRuntime.pickupTrack.stuckHits += 1;
+          if (farmRuntime.pickupTrack.stuckHits >= 2) {
+            skipFarmPickup(wantPickup, now, isGemLike(wantPickup.kind) ? 15000 : 20000);
+          }
+        }
+        const escPt = pickEscapeWaypoint(game, px, py, wantTarget.x, wantTarget.y);
+        st.tx = escPt.x;
+        st.ty = escPt.y;
+        st.detourUntil = now + 620;
+        farmRuntime.navCache.at = 0;
+        game.movePath = [escPt];
         return;
       }
     }
 
-    if (usePathfinding && game.walk) {
-      try {
-        let tx = wantTarget.x;
-        let ty = wantTarget.y;
-        if (typeof game.walk.nearestWalkable === "function") {
-          [tx, ty] = game.walk.nearestWalkable(tx, ty);
-        }
-        if (typeof game.walk.pathTo === "function") {
-          const p = game.walk.pathTo(px, py, tx, ty);
-          if (Array.isArray(p) && p.length) {
-            game.movePath = p;
-            return;
-          }
-        } else if (typeof game.walk.route === "function") {
-          const legs = game.walk.route(px, py, tx, ty);
-          if (legs && legs.length && Array.isArray(legs[0]) && legs[0].length) {
-            game.movePath = legs[0];
-            return;
-          }
-        }
-      } catch {}
+    // 5. 若正沿多段避牆路徑前往同一目標，保留現有路徑 450ms 不打斷轉彎
+    const nc = farmRuntime.navCache;
+    if (Array.isArray(game.movePath) && game.movePath.length > 0 && now - nc.at < 450 && Math.hypot(wantTarget.x - nc.tx, wantTarget.y - nc.ty) < 28) {
+      return;
     }
 
-    game.movePath = [wantTarget];
+    // 6. 全面使用避牆尋路（無障礙走直線、有牆自動繞走廊／門口；不可達掉落物立即拉黑略過）
+    const navPath = computeFarmNavPath(game, px, py, wantTarget.x, wantTarget.y, !!wantPickup);
+    if (!navPath) {
+      if (wantPickup) {
+        skipFarmPickup(wantPickup, now, isGemLike(wantPickup.kind) ? 15000 : 25000);
+        game.movePath = null;
+        return;
+      }
+      game.movePath = [wantTarget];
+      return;
+    }
+    nc.tx = wantTarget.x;
+    nc.ty = wantTarget.y;
+    nc.at = now;
+    game.movePath = navPath;
   }
 
   const api = {
