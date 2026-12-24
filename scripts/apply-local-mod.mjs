@@ -147,13 +147,13 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
-  // 5. 多角色上下文掛鉤（BI 正規化與 st 查詢目前角色）
+  // 5. 多角色上下文掛鉤（BI 正規化與 st 查詢目前角色；同時相容 2.9+ 等級上限 overCap 改動）
   results.push(
     applyReplace(
       out,
       "角色驗證上下文掛鉤",
-      /function BI\(a\)\{const e=\{/,
-      `function BI(a){globalThis.__RO_MOD?.setActiveChar?.(a);const e={`
+      /function BI\(a\)\{(const (?:overCap=a\.level>[a-zA-Z_$][\w$]*,)?e=\{)/,
+      (_, decl) => `function BI(a){globalThis.__RO_MOD?.setActiveChar?.(a);${decl}`
     )
   );
   out = results.at(-1).code;
