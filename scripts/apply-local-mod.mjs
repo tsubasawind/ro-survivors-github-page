@@ -265,14 +265,14 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
-  // 13. 戰鬥即時倍率：防禦倍率（hurtPlayer 承受傷害除以防禦倍率，最低扣 1；相容 2.4～2.8 愛麗絲物傷減免與深淵湖魔傷減免）
+  // 13. 戰鬥即時倍率：防禦倍率（hurtPlayer 承受傷害除以防禦倍率，最低扣 1；相容 2.4～2.8+ 愛麗絲／深淵湖／人面獅身像等所有減傷係數）
   results.push(
     applyReplace(
       out,
       "即時金手指：防禦倍率",
-      /if \(s\) return Math\.round\(e \* taken\);([\s\S]{0,650}?)const mitigated = \(e - this\.stats\.armor - this\.buffValue\("armor"\)\) \* \(1 - ([a-zA-Z_$][\w$]*)\) \* \(1 - ([a-zA-Z_$][\w$]*)\(this\.stats\.def\)\);(\s*const magicFactor = [^\n;]+;)?\s*return Math\.max\(1, Math\.round\(mitigated \* taken((?:\s*\*\s*[a-zA-Z_$][\w$]*)*)\)\);/,
-      (_, mid, redVar, Jr, magicDecl, extraFactors) =>
-        `const __dm=Math.max(.1,globalThis.__RO_MOD?.get?.().defMult??1);if (s) return e<=0?0:Math.max(1,Math.round(e * taken / __dm));${mid}const mitigated = (e - this.stats.armor - this.buffValue("armor")) * (1 - ${redVar}) * (1 - ${Jr}(this.stats.def));${magicDecl || ""}return Math.max(1, Math.round(mitigated * taken${extraFactors || ""} / __dm));`
+      /if \(s\) return Math\.round\(e \* taken\);([\s\S]{0,650}?)const mitigated = \(e - this\.stats\.armor - this\.buffValue\("armor"\)\) \* \(1 - ([a-zA-Z_$][\w$]*)\) \* \(1 - ([a-zA-Z_$][\w$]*)\(this\.stats\.def\)\);((?:\s*const [a-zA-Z_$][\w$]* = [^\n;]+;){0,3})\s*return Math\.max\(1, Math\.round\(mitigated \* taken((?:\s*\*\s*[a-zA-Z_$][\w$]*)*)\)\);/,
+      (_, mid, redVar, Jr, extraDecls, extraFactors) =>
+        `const __dm=Math.max(.1,globalThis.__RO_MOD?.get?.().defMult??1);if (s) return e<=0?0:Math.max(1,Math.round(e * taken / __dm));${mid}const mitigated = (e - this.stats.armor - this.buffValue("armor")) * (1 - ${redVar}) * (1 - ${Jr}(this.stats.def));${extraDecls || ""}return Math.max(1, Math.round(mitigated * taken${extraFactors || ""} / __dm));`
     )
   );
   out = results.at(-1).code;
