@@ -253,14 +253,14 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
-  // 12. 戰鬥即時倍率：傷害倍率（damageMultiplier）
+  // 12. 戰鬥即時倍率：傷害倍率（damageMultiplier；相容 2.9+ weaponBreak 等任意 buffValue 係數）
   results.push(
     applyReplace(
       out,
       "即時金手指：傷害倍率",
-      /damageMultiplier\(\)\{let ([a-zA-Z_$][\w$]*)=this\.stats\.damageMult\*\(1\+this\.buffValue\("damage"\)\)/,
-      (_, e) =>
-        `damageMultiplier(){let ${e}=this.stats.damageMult*(globalThis.__RO_MOD?.get?.().dmgMult??1)*(1+this.buffValue("damage"))`
+      /damageMultiplier\(\)\{let ([a-zA-Z_$][\w$]*)=this\.stats\.damageMult((?:\*\(1[+-]this\.buffValue\("[^"]+"\)\))+)/,
+      (_, e, buffs) =>
+        `damageMultiplier(){let ${e}=this.stats.damageMult*(globalThis.__RO_MOD?.get?.().dmgMult??1)${buffs}`
     )
   );
   out = results.at(-1).code;
