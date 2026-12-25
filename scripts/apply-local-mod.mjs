@@ -535,6 +535,41 @@ function patchSoulLinkerBundle(code) {
   return { code: out, okCount: results.filter((r) => r.ok).length, total: results.length };
 }
 
+function patchOfficialLoginBundle(code) {
+  let out = code;
+  const results = [];
+
+  // 1. 修復 Fork 官方登入模式（delegated）下 remoteFriends 每 1.5 秒無條件重讀全存檔造成 195ms 凍結的效能問題
+  //    對齊官方主站 standalone-friend-network.js，加入 (token, place, ref) 快取判斷，未切換場景／角色時直接 return
+  results.push(
+    applyReplace(
+      out,
+      "Fork 官方登入好友同步場景快取（防每 1.5 秒凍結）",
+      /function remoteFriends\(social,\s*\{game,\s*lease,\s*onParty,\s*show,\s*error\}\)\s*\{\s*let stopped = false,\s*last,\s*pending;\s*const jobs = \[\.\.\.game\.jobs\(\)\];\s*async function sync\(\)\s*\{\s*if \(stopped \|\| !lease\(\)\) return;\s*if \(pending\) return pending;\s*const \{place,read\} = game\.scene\(\);\s*const hero = read\(\);\s*const scene = \{place,name:hero\?\.name,look:game\.appearance\(hero\),profile:hero \? game\.profile\(hero\) : null\};\s*const key = JSON\.stringify\(\[lease\(\),scene\]\);\s*if \(key === last\) return;\s*pending = social\("scene",\{scene,jobs\}\)\.then\(ok => \{ if \(ok\) last = key; \}\)\s*\.finally\(\(\) => \{ pending = null; \}\);\s*return pending;\s*\}/,
+      () => `function remoteFriends(social, {game, lease, onParty, show, error}) {
+  let stopped = false, last, lastScene, pending;
+  const jobs = [...game.jobs()];
+  async function sync() {
+    const token = lease();
+    if (stopped || !token) return;
+    if (pending) return pending;
+    const {place,ref,read} = game.scene();
+    if (lastScene && lastScene.token === token && lastScene.place === place && lastScene.ref === ref) return;
+    const hero = read();
+    const scene = {place,name:hero?.name,look:game.appearance(hero),profile:hero ? game.profile(hero) : null};
+    const key = JSON.stringify([token,scene]);
+    if (key === last) { lastScene = {token,place,ref}; return; }
+    pending = social("scene",{scene,jobs}).then(ok => { if (ok) { last = key; lastScene = {token,place,ref}; } })
+      .finally(() => { pending = null; });
+    return pending;
+  }`
+    )
+  );
+  out = results.at(-1).code;
+
+  return { code: out, okCount: results.filter((r) => r.ok).length, total: results.length };
+}
+
 export function applyLocalMod(destination, { root = process.cwd(), rerenderSw = true } = {}) {
   const buildDir = join(destination, "build");
   if (!existsSync(buildDir)) throw new Error(`Missing build directory in ${destination}`);
@@ -581,6 +616,14 @@ export function applyLocalMod(destination, { root = process.cwd(), rerenderSw = 
     console.log(`[local-mod] ${soulFile} 完成 ${res.okCount}/${res.total} 項補丁`);
   } else {
     console.warn("[local-mod] 警告：找不到 build/soul_linker-*.js");
+  }
+
+  // 對 official-login.js 套用 Fork 專用效能修復（避免每 1.5 秒重讀全存檔導致畫面頓挫）
+  const officialLoginPath = join(destination, "official-login.js");
+  if (existsSync(officialLoginPath)) {
+    const res = patchOfficialLoginBundle(readFileSync(officialLoginPath, "utf8"));
+    writeFileSync(officialLoginPath, res.code, "utf8");
+    console.log(`[local-mod] official-login.js 完成 ${res.okCount}/${res.total} 項補丁`);
   }
 
   // 重新渲染 sw.js 快取清單（先還原原始含 placeholder 的 sw.js）
