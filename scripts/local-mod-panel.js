@@ -1456,8 +1456,9 @@
     const isArenaLive = !!(g.wbRun && g.wbRun.arena && typeof g.wbRun.arena.update === "function");
     if (g.state !== "playing" && !(isArenaLive && g.state === "levelup")) return;
     const now = performance.now();
-    // 前景 requestAnimationFrame 正常運行時不插手，避免重複步進
-    if (now - farmRuntime.lastRafAdvanceAt < 120) {
+    // 前景 requestAnimationFrame 正常運行時不插手，避免筆電偶發掉幀觸發重複步進；切到背景(document.hidden)時 120ms 立即接手
+    const rafGraceMs = (typeof document !== "undefined" && document.hidden) ? 120 : 600;
+    if (now - farmRuntime.lastRafAdvanceAt < rafGraceMs) {
       farmRuntime.lastWorkerPumpAt = now;
       return;
     }
@@ -2736,8 +2737,10 @@
 
   function startGwHudWatcher() {
     if (gwRuntime.hudTimer) return;
-    gwRuntime.hudTimer = window.setInterval(() => {
+    const tickGwWatcher = () => {
+      gwRuntime.hudTimer = 0;
       const hudRoot = document.getElementById("guild-war-hud");
+      const prevInWar = gwRuntime.inWar;
       if (hudRoot) {
         if (!gwRuntime.inWar) {
           gwRuntime.inWar = true;
@@ -2752,7 +2755,13 @@
         gwRuntime.lockedTargetName = "";
         if (gwRuntime.hudEl) gwRuntime.hudEl.hidden = true;
       }
-    }, 280);
+      if (prevInWar !== gwRuntime.inWar && typeof scheduleGamepadPoll === "function") {
+        scheduleGamepadPoll(false);
+      }
+      const nextDelay = gwRuntime.inWar ? 280 : 1000;
+      gwRuntime.hudTimer = window.setTimeout(tickGwWatcher, nextDelay);
+    };
+    gwRuntime.hudTimer = window.setTimeout(tickGwWatcher, 1000);
   }
   if (typeof window !== "undefined") startGwHudWatcher();
 
@@ -4732,7 +4741,7 @@
       "#rm-dps-hud .rd-muted{color:#94a3b8;font-size:11px}",
       "#rm-dps-hud .rd-cmp{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:7px;border:1px solid rgba(96,165,250,.38);border-radius:7px;background:rgba(15,23,42,.75)}",
       "#rm-dps-hud .rd-mini{padding:5px 10px;font-size:11px;display:flex;align-items:center;justify-content:space-between;gap:8px}",
-      "#rm-gw-hud{position:fixed;top:64px;right:16px;z-index:2147482999;width:min(316px,calc(100vw - 24px));max-height:calc(100vh - 96px);display:flex;flex-direction:column;background:rgba(16,21,30,.91);backdrop-filter:blur(8px);color:#e6eaf2;border:1px solid rgba(148,163,184,.28);border-radius:9px;box-shadow:0 10px 26px rgba(0,0,0,.48);font:12px/1.38 'Microsoft JhengHei','Noto Sans TC',system-ui,sans-serif;user-select:none}",
+      "#rm-gw-hud{position:fixed;top:64px;right:16px;z-index:2147482999;width:min(316px,calc(100vw - 24px));max-height:calc(100vh - 96px);display:flex;flex-direction:column;background:rgba(16,21,30,.95);color:#e6eaf2;border:1px solid rgba(148,163,184,.28);border-radius:9px;box-shadow:0 10px 26px rgba(0,0,0,.48);font:12px/1.38 'Microsoft JhengHei','Noto Sans TC',system-ui,sans-serif;user-select:none}",
       "#rm-gw-hud[hidden]{display:none}",
       "#rm-gw-hud *{box-sizing:border-box}",
       "#rm-gw-hud .gw-head{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 9px;background:rgba(12,16,24,.94);border-bottom:1px solid rgba(148,163,184,.2);border-radius:9px 9px 0 0;cursor:move}",
@@ -8233,6 +8242,8 @@
     panelEl.querySelectorAll("[data-pad-hotkey]").forEach((btn) => {
       btn.addEventListener("click", () => {
         api.set({ padHotkey: btn.dataset.padHotkey });
+        padState.hasConnectedPad = hasAnyConnectedGamepad();
+        scheduleGamepadPoll(false);
         setStatus("已即時更新 Xbox 搖桿呼叫熱鍵。");
       });
     });
@@ -8360,10 +8371,13 @@
     lastToggleAt: 0,
     prevCombo: false,
     prevBtns: new Uint8Array(20),
+    curBtns: new Uint8Array(20),
     repeatDir: "",
     repeatAt: 0,
     triggerRepeatDir: 0,
     triggerRepeatAt: 0,
+    pollTimer: 0,
+    hasConnectedPad: false,
   };
 
   function isGamepadBlocked() {
@@ -8625,163 +8639,211 @@
     return fallback;
   }
 
-  function pollGamepadLoop() {
-    requestAnimationFrame(pollGamepadLoop);
-    const gp = pickActiveGamepad();
-    if (!gp) {
+  function hasAnyConnectedGamepad() {
+    if (typeof navigator === "undefined" || typeof navigator.getGamepads !== "function") return false;
+    try {
+      const pads = navigator.getGamepads();
+      if (!pads) return false;
+      for (let i = 0; i < pads.length; i++) {
+        const p = pads[i];
+        if (p && p.connected && p.buttons && p.buttons.length >= 12) return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  function getDesiredGamepadPollInterval() {
+    if (typeof document !== "undefined" && document.hidden) return 0;
+    if (!padState.hasConnectedPad) return 0;
+    const panelOpen = !!(panelEl && !panelEl.hidden);
+    if (panelOpen) return 33;
+    if (gwRuntime.inWar && farmCfg.gwHotkeys) return 33;
+    if (cfg.padHotkey === "off") return 0;
+    return 150;
+  }
+
+  function scheduleGamepadPoll(immediate) {
+    if (padState.pollTimer) {
+      clearTimeout(padState.pollTimer);
+      padState.pollTimer = 0;
+    }
+    const interval = getDesiredGamepadPollInterval();
+    if (interval <= 0) {
       padState.prevCombo = false;
       padState.prevBtns.fill(0);
       return;
     }
-    const now = performance.now();
-    const isDown = (idx) => !!(gp.buttons[idx] && (gp.buttons[idx].pressed || gp.buttons[idx].value > 0.55));
-    const curBtns = new Uint8Array(20);
-    for (let i = 0; i < Math.min(20, gp.buttons.length); i++) curBtns[i] = isDown(i) ? 1 : 0;
-    const just = (idx) => curBtns[idx] === 1 && padState.prevBtns[idx] === 0;
+    padState.pollTimer = window.setTimeout(pollGamepadStep, immediate ? 0 : interval);
+  }
 
-    // 1. 檢查呼叫／關閉熱鍵
-    let comboDown = false;
-    if (cfg.padHotkey === "l3r3") comboDown = curBtns[10] === 1 && curBtns[11] === 1;
-    else if (cfg.padHotkey === "lbview") comboDown = curBtns[4] === 1 && curBtns[8] === 1;
+  function pollGamepadStep() {
+    padState.pollTimer = 0;
+    if (getDesiredGamepadPollInterval() <= 0) {
+      padState.prevCombo = false;
+      padState.prevBtns.fill(0);
+      return;
+    }
+    try {
+      const gp = pickActiveGamepad();
+      if (!gp) {
+        padState.hasConnectedPad = false;
+        padState.prevCombo = false;
+        padState.prevBtns.fill(0);
+        return;
+      }
+      const now = performance.now();
+      const isDown = (idx) => !!(gp.buttons[idx] && (gp.buttons[idx].pressed || gp.buttons[idx].value > 0.55));
+      const curBtns = padState.curBtns;
+      curBtns.fill(0);
+      for (let i = 0; i < Math.min(20, gp.buttons.length); i++) curBtns[i] = isDown(i) ? 1 : 0;
+      const just = (idx) => curBtns[idx] === 1 && padState.prevBtns[idx] === 0;
 
-    if (comboDown && !padState.prevCombo && now - padState.lastToggleAt > 380) {
-      padState.lastToggleAt = now;
-      padState.prevCombo = true;
-      padState.prevBtns.set(curBtns);
-      const willShow = !panelEl || panelEl.hidden;
-      padState.active = true;
-      padState.adjusting = false;
-      togglePanel(willShow);
-      if (willShow) {
-        restorePadFocus(true);
+      // 1. 檢查呼叫／關閉熱鍵
+      let comboDown = false;
+      if (cfg.padHotkey === "l3r3") comboDown = curBtns[10] === 1 && curBtns[11] === 1;
+      else if (cfg.padHotkey === "lbview") comboDown = curBtns[4] === 1 && curBtns[8] === 1;
+
+      if (comboDown && !padState.prevCombo && now - padState.lastToggleAt > 380) {
+        padState.lastToggleAt = now;
+        padState.prevCombo = true;
+        padState.prevBtns.set(curBtns);
+        const willShow = !panelEl || panelEl.hidden;
+        padState.active = true;
+        padState.adjusting = false;
+        togglePanel(willShow);
+        if (willShow) {
+          restorePadFocus(true);
+        } else {
+          padState.blockUntil = now + 260;
+        }
+        return;
+      }
+      padState.prevCombo = comboDown;
+
+      // 面板未開啟時：若在公會戰戰場內，提供 Xbox 搖桿專用鎖定／戰況／輔助小視窗快捷操作
+      if (!panelEl || panelEl.hidden) {
+        if (document.getElementById("guild-war-hud") && farmCfg.gwHotkeys && !isGwOverlayBlocking()) {
+          const glx = (gp.axes && gp.axes[0]) || 0;
+          const gly = (gp.axes && gp.axes[1]) || 0;
+          if (Math.abs(glx) > 0.25 || Math.abs(gly) > 0.25) {
+            gwRuntime.manualUntil = now + 1500;
+          }
+          if (just(0)) {
+            lockGuildWarMetal();
+          } else if (just(2)) {
+            cycleGuildWarEnemy();
+          } else if (just(1)) {
+            unlockGuildWarTarget();
+          } else if (just(3)) {
+            // Y 鍵開關公會戰戰況，並攔截原版手把派發的合成 c 鍵避免同時彈出 #run-stats
+            gwRuntime.suppressCKeyUntil = now + 240;
+            const ranksBtn = document.querySelector("#guild-war-hud .war-ranks");
+            if (ranksBtn) ranksBtn.click();
+          } else if (just(8) && !curBtns[4]) {
+            toggleGwAssistHud();
+          }
+        }
+        padState.prevBtns.set(curBtns);
+        return;
+      }
+
+      // 偵測到任何搖桿輸入時自動啟用搖桿焦點與底部提示列
+      const lx = (gp.axes && gp.axes[0]) || 0;
+      const ly = (gp.axes && gp.axes[1]) || 0;
+      const ry = (gp.axes && gp.axes[3]) || 0;
+      const anyBtn = curBtns.some((v) => v === 1);
+      if (!padState.active && (anyBtn || Math.abs(lx) > 0.45 || Math.abs(ly) > 0.45 || Math.abs(ry) > 0.25)) {
+        padState.active = true;
+        restorePadFocus(false);
+      }
+
+      // 2. 右蘑菇頭捲動
+      if (Math.abs(ry) > 0.22) {
+        handlePadScroll(ry);
+      }
+
+      // 3. 方向鍵／左蘑菇頭（支援連發）
+      let dir = "";
+      if (curBtns[12] || ly < -0.5) dir = "up";
+      else if (curBtns[13] || ly > 0.5) dir = "down";
+      else if (curBtns[14] || lx < -0.5) dir = "left";
+      else if (curBtns[15] || lx > 0.5) dir = "right";
+
+      if (dir) {
+        const fire = dir !== padState.repeatDir || now >= padState.repeatAt;
+        if (fire) {
+          padState.repeatAt = dir !== padState.repeatDir ? now + 320 : now + 105;
+          padState.repeatDir = dir;
+          if (padState.adjusting) {
+            if (dir === "left" || dir === "up") stepPadAdjust(-1, false);
+            else stepPadAdjust(1, false);
+          } else {
+            movePadFocus(dir);
+          }
+        }
       } else {
+        padState.repeatDir = "";
+        padState.repeatAt = 0;
+      }
+
+      // 4. 調整模式下的 LT / RT 大步加減（支援連發）
+      if (padState.adjusting) {
+        const trigDir = curBtns[7] ? 1 : (curBtns[6] ? -1 : 0);
+        if (trigDir !== 0) {
+          if (trigDir !== padState.triggerRepeatDir || now >= padState.triggerRepeatAt) {
+            padState.triggerRepeatAt = trigDir !== padState.triggerRepeatDir ? now + 280 : now + 95;
+            padState.triggerRepeatDir = trigDir;
+            stepPadAdjust(trigDir, true);
+          }
+        } else {
+          padState.triggerRepeatDir = 0;
+          padState.triggerRepeatAt = 0;
+        }
+        if (just(0) || just(1)) {
+          exitPadAdjust(true);
+        }
+        padState.prevBtns.set(curBtns);
+        return;
+      }
+
+      // 5. 一般模式按鍵：LB / RB 換頁、A 確認、B 關閉、Y 快捷
+      if (just(4) || just(5)) {
+        const step = just(5) ? 1 : -1;
+        const curIdx = PANEL_TAB_IDS.indexOf(activeTab);
+        const nextIdx = (curIdx + step + PANEL_TAB_IDS.length) % PANEL_TAB_IDS.length;
+        activeTab = PANEL_TAB_IDS[nextIdx];
+        statusMsg = "";
+        padState.adjusting = false;
+        padState.focusKey = "";
+        padState.focusIdx = 0;
+        renderPanel({ resetScroll: true });
+      } else if (just(0)) {
+        const el = padState.focusedEl && padState.focusedEl.isConnected ? padState.focusedEl : getPadFocusables()[0];
+        if (el) {
+          if (el.tagName === "SELECT" || (el.tagName === "INPUT" && el.type === "number")) {
+            padState.adjusting = true;
+            setPadFocus(el, true);
+          } else {
+            el.click();
+          }
+        }
+      } else if (just(1)) {
         padState.blockUntil = now + 260;
+        togglePanel(false);
+      } else if (just(3)) {
+        const reloadBtn = panelEl.querySelector("#rm-reload-now");
+        if (reloadBtn) {
+          reloadBtn.click();
+        } else if (activeTab === "farm") {
+          const farmBtn = panelEl.querySelector("#rm-farm-stop") || panelEl.querySelector("#rm-farm-start");
+          if (farmBtn) farmBtn.click();
+        }
       }
-      return;
-    }
-    padState.prevCombo = comboDown;
 
-    // 面板未開啟時：若在公會戰戰場內，提供 Xbox 搖桿專用鎖定／戰況／輔助小視窗快捷操作
-    if (!panelEl || panelEl.hidden) {
-      if (document.getElementById("guild-war-hud") && farmCfg.gwHotkeys && !isGwOverlayBlocking()) {
-        const glx = (gp.axes && gp.axes[0]) || 0;
-        const gly = (gp.axes && gp.axes[1]) || 0;
-        if (Math.abs(glx) > 0.25 || Math.abs(gly) > 0.25) {
-          gwRuntime.manualUntil = now + 1500;
-        }
-        if (just(0)) {
-          lockGuildWarMetal();
-        } else if (just(2)) {
-          cycleGuildWarEnemy();
-        } else if (just(1)) {
-          unlockGuildWarTarget();
-        } else if (just(3)) {
-          // Y 鍵開關公會戰戰況，並攔截原版手把派發的合成 c 鍵避免同時彈出 #run-stats
-          gwRuntime.suppressCKeyUntil = now + 240;
-          const ranksBtn = document.querySelector("#guild-war-hud .war-ranks");
-          if (ranksBtn) ranksBtn.click();
-        } else if (just(8) && !curBtns[4]) {
-          toggleGwAssistHud();
-        }
-      }
       padState.prevBtns.set(curBtns);
-      return;
+    } finally {
+      scheduleGamepadPoll(false);
     }
-
-    // 偵測到任何搖桿輸入時自動啟用搖桿焦點與底部提示列
-    const lx = (gp.axes && gp.axes[0]) || 0;
-    const ly = (gp.axes && gp.axes[1]) || 0;
-    const ry = (gp.axes && gp.axes[3]) || 0;
-    const anyBtn = curBtns.some((v) => v === 1);
-    if (!padState.active && (anyBtn || Math.abs(lx) > 0.45 || Math.abs(ly) > 0.45 || Math.abs(ry) > 0.25)) {
-      padState.active = true;
-      restorePadFocus(false);
-    }
-
-    // 2. 右蘑菇頭捲動
-    if (Math.abs(ry) > 0.22) {
-      handlePadScroll(ry);
-    }
-
-    // 3. 方向鍵／左蘑菇頭（支援連發）
-    let dir = "";
-    if (curBtns[12] || ly < -0.5) dir = "up";
-    else if (curBtns[13] || ly > 0.5) dir = "down";
-    else if (curBtns[14] || lx < -0.5) dir = "left";
-    else if (curBtns[15] || lx > 0.5) dir = "right";
-
-    if (dir) {
-      const fire = dir !== padState.repeatDir || now >= padState.repeatAt;
-      if (fire) {
-        padState.repeatAt = dir !== padState.repeatDir ? now + 320 : now + 105;
-        padState.repeatDir = dir;
-        if (padState.adjusting) {
-          if (dir === "left" || dir === "up") stepPadAdjust(-1, false);
-          else stepPadAdjust(1, false);
-        } else {
-          movePadFocus(dir);
-        }
-      }
-    } else {
-      padState.repeatDir = "";
-      padState.repeatAt = 0;
-    }
-
-    // 4. 調整模式下的 LT / RT 大步加減（支援連發）
-    if (padState.adjusting) {
-      const trigDir = curBtns[7] ? 1 : (curBtns[6] ? -1 : 0);
-      if (trigDir !== 0) {
-        if (trigDir !== padState.triggerRepeatDir || now >= padState.triggerRepeatAt) {
-          padState.triggerRepeatAt = trigDir !== padState.triggerRepeatDir ? now + 280 : now + 95;
-          padState.triggerRepeatDir = trigDir;
-          stepPadAdjust(trigDir, true);
-        }
-      } else {
-        padState.triggerRepeatDir = 0;
-        padState.triggerRepeatAt = 0;
-      }
-      if (just(0) || just(1)) {
-        exitPadAdjust(true);
-      }
-      padState.prevBtns.set(curBtns);
-      return;
-    }
-
-    // 5. 一般模式按鍵：LB / RB 換頁、A 確認、B 關閉、Y 快捷
-    if (just(4) || just(5)) {
-      const step = just(5) ? 1 : -1;
-      const curIdx = PANEL_TAB_IDS.indexOf(activeTab);
-      const nextIdx = (curIdx + step + PANEL_TAB_IDS.length) % PANEL_TAB_IDS.length;
-      activeTab = PANEL_TAB_IDS[nextIdx];
-      statusMsg = "";
-      padState.adjusting = false;
-      padState.focusKey = "";
-      padState.focusIdx = 0;
-      renderPanel({ resetScroll: true });
-    } else if (just(0)) {
-      const el = padState.focusedEl && padState.focusedEl.isConnected ? padState.focusedEl : getPadFocusables()[0];
-      if (el) {
-        if (el.tagName === "SELECT" || (el.tagName === "INPUT" && el.type === "number")) {
-          padState.adjusting = true;
-          setPadFocus(el, true);
-        } else {
-          el.click();
-        }
-      }
-    } else if (just(1)) {
-      padState.blockUntil = now + 260;
-      togglePanel(false);
-    } else if (just(3)) {
-      const reloadBtn = panelEl.querySelector("#rm-reload-now");
-      if (reloadBtn) {
-        reloadBtn.click();
-      } else if (activeTab === "farm") {
-        const farmBtn = panelEl.querySelector("#rm-farm-stop") || panelEl.querySelector("#rm-farm-start");
-        if (farmBtn) farmBtn.click();
-      }
-    }
-
-    padState.prevBtns.set(curBtns);
   }
 
   function ensurePanel() {
@@ -8818,10 +8880,34 @@
       padState.blockUntil = Math.max(padState.blockUntil, performance.now() + 220);
     }
     updateFabVisual();
+    if (show) padState.hasConnectedPad = hasAnyConnectedGamepad();
+    scheduleGamepadPoll(show);
   }
 
-  if (typeof requestAnimationFrame === "function") {
-    requestAnimationFrame(pollGamepadLoop);
+  if (typeof window !== "undefined") {
+    padState.hasConnectedPad = hasAnyConnectedGamepad();
+    scheduleGamepadPoll(false);
+    window.addEventListener("gamepadconnected", () => {
+      padState.hasConnectedPad = true;
+      scheduleGamepadPoll(true);
+    });
+    window.addEventListener("gamepaddisconnected", () => {
+      padState.hasConnectedPad = hasAnyConnectedGamepad();
+      scheduleGamepadPoll(false);
+    });
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          if (padState.pollTimer) {
+            clearTimeout(padState.pollTimer);
+            padState.pollTimer = 0;
+          }
+        } else {
+          padState.hasConnectedPad = hasAnyConnectedGamepad();
+          scheduleGamepadPoll(false);
+        }
+      });
+    }
   }
 
   // 手機／平板三指輕點備援手勢（即使隱藏浮動按鈕也能叫出面板）
@@ -9543,9 +9629,9 @@
   function startDpsHudTimer() {
     if (dpsUi.timer) clearInterval(dpsUi.timer);
     dpsUi.timer = window.setInterval(() => {
-      if (!dpsUi.visible || dpsUi.view !== "live" || dpsUi.drag) return;
+      if (!dpsUi.visible || dpsUi.view !== "live" || dpsUi.drag || (typeof document !== "undefined" && document.hidden)) return;
       try { renderDpsHud(); } catch {}
-    }, 600);
+    }, 850);
   }
 
   function stopDpsHudTimer() {
