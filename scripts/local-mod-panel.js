@@ -1223,7 +1223,7 @@
       ? bridge.bossModes
       : {
           world: { boss: "maya", path: "shared-boss", startMinute: 30, attack: 3 },
-          dungeon: { boss: "maya", path: "world-boss", startMinute: 0, attack: 1 },
+          dungeon: { boss: "phreeoni", path: "world-boss", startMinute: 0, attack: 1 },
         };
     const defaultStage = (bridge && bridge.worldBossStage) ? bridge.worldBossStage : "ant_nest";
     const modes = [];
@@ -1241,6 +1241,8 @@
       let bossName = bossId;
       if (bossId === "maya") {
         bossName = "蟻后 (Maya)";
+      } else if (bossId === "phreeoni") {
+        bossName = "皮里恩 (Phreeoni)";
       } else if (bridge && bridge.monsters && bridge.monsters[bossId] && bridge.monsters[bossId].name) {
         bossName = bridge.monsters[bossId].name;
       } else if (title.includes("：")) {
@@ -1249,6 +1251,11 @@
         bossName = title.split(":").slice(1).join(":").trim() || bossId;
       }
       const startMin = Number.isFinite(def.startMinute) ? def.startMinute : (key === "world" ? 30 : 0);
+      const resolvedStage =
+        def.stage
+        || (bridge && typeof bridge.bossStage === "function" ? bridge.bossStage(key) : "")
+        || (bridge && bridge.bosses && bridge.bosses[bossId] && bridge.bosses[bossId].stage)
+        || (bossId === "phreeoni" ? "sograt_desert" : defaultStage);
       modes.push({
         mode: key,
         boss: bossId,
@@ -1256,7 +1263,7 @@
         modeName,
         title,
         startMinute: startMin,
-        stageId: def.stage || defaultStage,
+        stageId: resolvedStage,
       });
       if (!mvpMap.has(bossId)) {
         mvpMap.set(bossId, { id: bossId, name: bossName });
@@ -1830,14 +1837,18 @@
     updateFarmLiveDom();
     try {
       const stageToRun = farmRuntime.stageId;
-      const isManualBoss = stageToRun === "wb_world" || stageToRun === "wb_dungeon" || stageToRun === (bridge.worldBossStage || "ant_nest");
+      const { modes: bossCatalogModes } = getBossCatalog();
+      const matchedBossByStage = bossCatalogModes.find((m) => m.stageId === stageToRun);
+      const isManualBoss = stageToRun === "wb_world" || stageToRun === "wb_dungeon" || stageToRun === (bridge.worldBossStage || "ant_nest") || !!matchedBossByStage;
+      const manualBossMode = stageToRun === "wb_world" ? "world" : (stageToRun === "wb_dungeon" ? "dungeon" : (matchedBossByStage ? matchedBossByStage.mode : "dungeon"));
+      const manualBossInfo = bossCatalogModes.find((m) => m.mode === manualBossMode) || null;
       const launchOpts = isManualBoss
-        ? { bossMode: stageToRun === "wb_world" ? "world" : "dungeon", stageId: bridge.worldBossStage || "ant_nest" }
+        ? { bossMode: manualBossMode, stageId: (manualBossInfo && manualBossInfo.stageId) || (bridge && typeof bridge.bossStage === "function" && bridge.bossStage(manualBossMode)) || (bridge.worldBossStage || "ant_nest") }
         : null;
       if (isManualBoss) {
         farmRuntime.boss.inBossRun = true;
         farmRuntime.boss.activeMode = launchOpts.bossMode;
-        farmRuntime.boss.activeTitle = launchOpts.bossMode === "world" ? "世界王" : "副本王";
+        farmRuntime.boss.activeTitle = (manualBossInfo && manualBossInfo.title) || (launchOpts.bossMode === "world" ? "世界王" : "副本王");
       }
       const res = await bridge.launchStage(farmRuntime.charId, stageToRun, farmCfg.pace, launchOpts);
       if (!farmRuntime.running) return;
@@ -2041,7 +2052,7 @@
           if (!farmRuntime.running) return;
           const bridge = globalThis.__RO_MOD_BRIDGE;
           const { modes } = getBossCatalog();
-          const modeInfo = modes.find((m) => m.mode === mode) || { mode, title, stageId: (bridge && bridge.worldBossStage) || "ant_nest" };
+          const modeInfo = modes.find((m) => m.mode === mode) || { mode, title, stageId: (bridge && typeof bridge.bossStage === "function" && bridge.bossStage(mode)) || (bridge && bridge.worldBossStage) || "ant_nest" };
           // 重新問一次伺服器確認王還沒死再重進
           if (bridge && typeof bridge.queryBossMode === "function") {
             const q = await bridge.queryBossMode(mode, farmRuntime.charId);
@@ -3549,7 +3560,7 @@
 
   // ---------- 2.5.0 官方雲端資產上限健檢（對齊 server/game-security.sql） ----------
   const CLOUD_RARE_ITEMS = new Set([1124, 1131, 1133, 1138, 1222, 1261, 1262, 1265, 1304, 1370, 1413, 1466, 1528, 1530, 1557, 1558, 1613, 1722, 1734, 1812, 1813, 1913, 1964, 2107, 2108, 2115, 2254, 2255, 2256, 2282, 2311, 2353, 2357, 2367, 2410, 2418, 2419, 2507, 2515, 2614, 2629, 2630, 2678, 2679, 5013, 5038, 13001, 13156, 13160, 13303, 13435]);
-  const CLOUD_RARE_CARDS = new Set([4064, 4099, 4104, 4109, 4112, 4113, 4122, 4126, 4127, 4133, 4138, 4142, 4146, 4148, 4166, 4169, 4185, 4187, 4194, 4196, 4204, 4206, 4220, 4222, 4229, 4235, 4243, 4244, 4246, 4251, 4253, 4268, 4275, 4277, 4293, 4297, 4299, 4303, 4305, 4311, 4313, 4315, 4318, 4319, 4323, 4324, 4329, 4331, 4378, 4379, 4380, 4381, 4382, 4383, 4384, 4385, 4386, 4415, 4417, 4625, 4626, 95101, 95102]);
+  const CLOUD_RARE_CARDS = new Set([4064, 4099, 4104, 4109, 4112, 4113, 4121, 4122, 4126, 4127, 4133, 4138, 4142, 4146, 4148, 4166, 4169, 4185, 4187, 4194, 4196, 4204, 4206, 4220, 4222, 4229, 4235, 4243, 4244, 4246, 4251, 4253, 4268, 4275, 4277, 4293, 4297, 4299, 4303, 4305, 4311, 4313, 4315, 4318, 4319, 4323, 4324, 4329, 4331, 4378, 4379, 4380, 4381, 4382, 4383, 4384, 4385, 4386, 4415, 4417, 4625, 4626, 95101, 95102]);
   const CLOUD_LIMITS = {
     rare: 2000,
     kafra: 10000000,
@@ -9056,7 +9067,8 @@
 
   function getDpsStageName(stageId) {
     const bridge = globalThis.__RO_MOD_BRIDGE;
-    if (bridge && stageId === bridge.worldBossStage) return "世界王：蟻穴 (Maya)";
+    if (stageId === "sograt_desert") return "副本王：蘇克拉特沙漠 (皮里恩)";
+    if (bridge && stageId === bridge.worldBossStage) return "世界王：蟻穴 (蟻后 Maya)";
     if (bridge && stageId === bridge.arenaId) return "全 MVP 挑戰副本";
     if (bridge && typeof bridge.stageName === "function") {
       try { const n = bridge.stageName(stageId); if (n) return n; } catch {}
