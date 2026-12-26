@@ -1436,14 +1436,18 @@
       farmRuntime.lastIdleTouchAt = nowWall;
       try { bridge && typeof bridge.touchIdle === "function" && bridge.touchIdle(); } catch {}
     }
-    // Web Worker 心跳同步驅動定時搶王檢查，防止 Chrome 背景將 setTimeout 降頻錯過開王第一秒
-    if (farmCfg.bossSchedEnabled && farmRuntime.boss.nextPollDueAt > 0 && !farmRuntime.boss.checking && nowWall >= farmRuntime.boss.nextPollDueAt) {
-      if (farmRuntime.boss.pollTimer) {
-        clearTimeout(farmRuntime.boss.pollTimer);
-        farmRuntime.boss.pollTimer = 0;
+    // Web Worker 心跳同步驅動定時搶王檢查，防止 Chrome 背景將 setTimeout 降頻錯過開王第一秒，並附排程自癒保險絲
+    if (farmCfg.bossSchedEnabled && !farmRuntime.boss.inBossRun && !farmRuntime.boss.interruptingForBoss && !farmRuntime.boss.checking) {
+      const due = farmRuntime.boss.nextPollDueAt > 0 && nowWall >= farmRuntime.boss.nextPollDueAt;
+      const stalled = !farmRuntime.boss.pollTimer && farmRuntime.boss.nextPollDueAt === 0;
+      if (due || stalled) {
+        if (farmRuntime.boss.pollTimer) {
+          clearTimeout(farmRuntime.boss.pollTimer);
+          farmRuntime.boss.pollTimer = 0;
+        }
+        farmRuntime.boss.nextPollDueAt = nowWall + 5000;
+        void pollBossScheduleNow(false);
       }
-      farmRuntime.boss.nextPollDueAt = nowWall + 5000;
-      void pollBossScheduleNow(false);
     }
     const g = (bridge && typeof bridge.getGame === "function" ? bridge.getGame() : null) || activeGame;
     if (!g) return;
@@ -1818,6 +1822,12 @@
         }
         scheduleBossPoll(nextDelay);
       }
+    } catch (err) {
+      farmRuntime.boss.statusText = `查詢開王例外：${err && err.message ? err.message : String(err)}`;
+      updateFarmLiveDom();
+      if (!manualCheck && farmRuntime.running && farmCfg.bossSchedEnabled && !farmRuntime.boss.inBossRun) {
+        scheduleBossPoll(10000);
+      }
     } finally {
       farmRuntime.boss.checking = false;
     }
@@ -1872,6 +1882,9 @@
       const now = performance.now();
       farmRuntime.lastRafAdvanceAt = now;
       farmRuntime.lastWorkerPumpAt = now;
+      if (farmCfg.bossSchedEnabled && !isManualBoss && !farmRuntime.boss.inBossRun && !farmRuntime.boss.pollTimer && !farmRuntime.boss.checking) {
+        scheduleBossPoll(3000);
+      }
       updateFarmLiveDom();
     } catch (err) {
       stopAutoFarm("啟動副本發生例外：" + (err && err.message ? err.message : String(err)));
