@@ -453,6 +453,18 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
+  // 26. 選角頁搖桿效能修復：原版搖桿提示列每幀呼叫 i()（會重讀全存檔 js() 導致 195ms/幀卡死），改讀 DOM .empty 狀態
+  results.push(
+    applyReplace(
+      out,
+      "選角頁搖桿防每幀重讀存檔",
+      /(\bro\("charselect",[\s\S]{0,420}?,\s*([a-zA-Z_$][\w$]*)\s*=>\s*[a-zA-Z_$][\w$]*\s*\?\s*\[\["A","Mover aquí"\],\["B","Cancelar"\]\]\s*:\s*\[\["A",\s*\2!=null&&\2\.closest\("#slots"\)\?)([a-zA-Z_$][\w$]*)\(\)\?"Jugar":"Crear":"Elegir"/,
+      (_, head, pVar) =>
+        `${head}!((${pVar}.closest(".slot")??document.querySelector("#slots .slot.selected"))?.classList.contains("empty")??!0)?"Jugar":"Crear":"Elegir"`
+    )
+  );
+  out = results.at(-1).code;
+
   return { code: out, okCount: results.filter((r) => r.ok).length, total: results.length };
 }
 
