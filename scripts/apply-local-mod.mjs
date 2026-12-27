@@ -477,6 +477,18 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
+  // 28. 選角頁頂欄 MutationObserver 防誤觸發：原版監聽 #charselect 的 class 屬性卻未比對 hidden 狀態，導致搖桿 Ks() 每次切換 .pad-hover 就重複呼叫 n()（連跑兩次 js() 凍結 385ms）
+  results.push(
+    applyReplace(
+      out,
+      "選角頁頂欄防搖桿 .pad-hover 誤觸發重算",
+      /new MutationObserver\(\(\)=>\{document\.getElementById\("charselect"\)\.classList\.contains\("hidden"\)\|\|\(([a-zA-Z_$][\w$]*)\(\),([a-zA-Z_$][\w$]*)\(\)\)\}\)\.observe\(document\.getElementById\("charselect"\),\{attributes:!0,attributeFilter:\["class"\]\}\)/,
+      (_, nFn, rVFn) =>
+        `(()=>{const __csEl=document.getElementById("charselect");let __csHid=__csEl.classList.contains("hidden");new MutationObserver(()=>{const __now=__csEl.classList.contains("hidden");if(__now!==__csHid){__csHid=__now;__now||(${nFn}(),${rVFn}())}}).observe(__csEl,{attributes:!0,attributeFilter:["class"]})})()`
+    )
+  );
+  out = results.at(-1).code;
+
   return { code: out, okCount: results.filter((r) => r.ok).length, total: results.length };
 }
 
