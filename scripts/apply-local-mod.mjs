@@ -465,6 +465,18 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
+  // 27. 選角頁切格增量效能修復：切換選中格子時不再重跑 js() 全存檔解析、不清空重畫全部 20 個格子與 14 隻立繪，改為增量切換＋120ms 動畫防抖
+  results.push(
+    applyReplace(
+      out,
+      "選角頁切格增量渲染（消除每格 300ms+ 卡頓）",
+      /const ([a-zA-Z_$][\w$]*)=\(([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)\)=>\{([a-zA-Z_$][\w$]*)=null,([a-zA-Z_$][\w$]*)\(\2,\3\),([a-zA-Z_$][\w$]*)=\3,([a-zA-Z_$][\w$]*)\(\)\},\7=\(\)=>\{var ([a-zA-Z_$][\w$]*);const \2=([a-zA-Z_$][\w$]*)\(\),\3=new Map\(\2\.map\(([a-zA-Z_$][\w$]*)=>\[\10\.slot,\10\]\)\),([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)\("slots"\);\11\.innerHTML="";([\s\S]{100,1500}?)renderCharacterSlot\(([a-zA-Z_$][\w$]*),\10===\6,([a-zA-Z_$][\w$]*)\.entryMedia\?\.selection,([a-zA-Z_$][\w$]*)\(([a-zA-Z_$][\w$]*)\),characterSpriteLook\(\17\),([a-zA-Z_$][\w$]*)\(\17\),\s*(\{compose:[^}]+\})\)([\s\S]{10,450}?)\6!==\10&&\(\6=\10,\7\(\)\)\},\11\.appendChild\(([a-zA-Z_$][\w$]*)\)\}(const [a-zA-Z_$][\w$]*=\3\.get\(\6\),[\s\S]{100,1600}?\.textContent=\4\?[a-zA-Z_$][\w$]*\("Cancelar"\):[a-zA-Z_$][\w$]*\("Mover"\))\}([\s\S]{100,2600}?)\4\?\(\6=Number\(([a-zA-Z_$][\w$]*)\.dataset\.i\),\7\(\)\):\24\.click\(\)/,
+      (_, nFn, pVar, bVar, sVar, jiFn, eVar, oFn, eTmp, jsFn, dolVar, vVar, veFn, beforeRender, cvVar, reVar, cnFn, cVar, qsFn, rendererObj, afterRender, lVar, infoBody, betweenMove, moveTarget) =>
+        `let __csCache=null,__csAnimT=0;const __csInfo=(${pVar},${bVar})=>{var ${eTmp};${infoBody}},__csDrawSlot=(__el,__ch,__sel)=>{if(!__el||!__ch)return;const __old=__el.querySelector("canvas");if(!__old)return;if(!__sel&&(__old.dataset.pose==="idle"||!__old.dataset.pose))return;const __cv=document.createElement("canvas");__cv.width=90,__cv.height=105,__old.replaceWith(__cv),void renderCharacterSlot(__cv,__sel,${reVar}.entryMedia?.selection,${cnFn}(__ch),characterSpriteLook(__ch),${qsFn}(__ch),${rendererObj})},__csFast=__next=>{const __sl=${veFn}("slots");if(!__csCache||__csCache.s!==${sVar}||!__sl||__sl.children.length!==__csCache.len){${eVar}=__next,${oFn}();return}const __prev=${eVar};if(__prev===__next)return;${eVar}=__next;const __pEl=__sl.children[__prev],__nEl=__sl.children[__next];__pEl&&(__pEl.classList.remove("selected"),__csDrawSlot(__pEl,__csCache.b.get(__prev),!1)),__nEl&&__nEl.classList.add("selected"),clearTimeout(__csAnimT);const __nCh=__csCache.b.get(__next);__nEl&&__nCh&&(__csAnimT=setTimeout(()=>{${eVar}===__next&&__nEl.isConnected&&__csDrawSlot(__nEl,__nCh,!0)},120)),__csInfo(__csCache.p,__csCache.b)},${nFn}=(${pVar},${bVar})=>{${sVar}=null,${jiFn}(${pVar},${bVar}),${eVar}=${bVar},${oFn}()},${oFn}=()=>{clearTimeout(__csAnimT);const ${pVar}=${jsFn}(),${bVar}=new Map(${pVar}.map(${dolVar}=>[${dolVar}.slot,${dolVar}])),${vVar}=${veFn}("slots");${vVar}.innerHTML="";${beforeRender}renderCharacterSlot(${cvVar},${dolVar}===${eVar},${reVar}.entryMedia?.selection,${cnFn}(${cVar}),characterSpriteLook(${cVar}),${qsFn}(${cVar}),${rendererObj})${afterRender}${eVar}!==${dolVar}&&__csFast(${dolVar})},${vVar}.appendChild(${lVar})}__csCache={p:${pVar},b:${bVar},s:${sVar},len:${vVar}.children.length},__csInfo(${pVar},${bVar})}${betweenMove}${sVar}?__csFast(Number(${moveTarget}.dataset.i)):${moveTarget}.click()`
+    )
+  );
+  out = results.at(-1).code;
+
   return { code: out, okCount: results.filter((r) => r.ok).length, total: results.length };
 }
 
