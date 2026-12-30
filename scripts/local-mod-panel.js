@@ -1066,6 +1066,7 @@
   const DEFAULT_FARM = {
     stageId: "",
     pace: 3,
+    raidLevel: 1,
     moveMode: "chase",
     kiteRange: 170,
     pickupPriority: true,
@@ -1109,6 +1110,7 @@
       const raw = JSON.parse(localStorage.getItem(FARM_KEY) || "null");
       if (!raw || typeof raw !== "object") return { ...DEFAULT_FARM };
       const pace = raw.pace === 1 || raw.pace === 2 || raw.pace === 3 ? raw.pace : 3;
+      const raidLevel = Number.isInteger(raw.raidLevel) && raw.raidLevel >= 0 && raw.raidLevel <= 3 ? raw.raidLevel : 1;
       const moveMode = raw.moveMode === "kite" || raw.moveMode === "stand" ? raw.moveMode : "chase";
       const gwMoveStyle = raw.gwMoveStyle === "melee" ? "melee" : "range";
       const bossSchedMode = raw.bossSchedMode === "wait_only" ? "wait_only" : "interrupt";
@@ -1117,6 +1119,7 @@
       return {
         stageId: typeof raw.stageId === "string" ? raw.stageId : "",
         pace,
+        raidLevel,
         moveMode,
         kiteRange: Math.round(clampNum(raw.kiteRange, 80, 360, 170)),
         pickupPriority: raw.pickupPriority !== false,
@@ -1297,6 +1300,7 @@
     const bridge = globalThis.__RO_MOD_BRIDGE;
     const list = [];
     const seen = new Set();
+    const floorRaidSet = new Set(Array.isArray(bridge && bridge.floorRaids) ? bridge.floorRaids : ["abyss_03", "abbey_03"]);
     if (bridge && Array.isArray(bridge.stages)) {
       for (const s of bridge.stages) {
         if (!s || !s.id || s.storyOnly || !s.map || seen.has(s.id)) continue;
@@ -1309,10 +1313,15 @@
         if (s.mvp && bridge.monsters && bridge.monsters[s.mvp]) {
           mvpText = bridge.monsters[s.mvp].name || s.mvp;
         }
-        const tag = s.season ? "活動" : ("T" + (s.tier || 1) + (s.levels ? " Lv." + s.levels : ""));
+        const sc = bridge.scripts ? bridge.scripts[s.id] : null;
+        const isFloorRaid = floorRaidSet.has(s.id) || !!(sc && sc.raidFloors);
+        const tag = isFloorRaid
+          ? ("大型遠征" + (s.levels ? " Lv." + s.levels : ""))
+          : (s.season ? "活動" : ("T" + (s.tier || 1) + (s.levels ? " Lv." + s.levels : "")));
         list.push({
           id: s.id,
-          group: s.season ? "season" : "normal",
+          group: isFloorRaid ? "raid" : (s.season ? "season" : "normal"),
+          isFloorRaid,
           name,
           label: `[${tag}] ${name}${mvpText ? " · " + mvpText : ""}`,
           mvp: mvpText,
@@ -1854,9 +1863,11 @@
       const isManualBoss = stageToRun === "wb_world" || stageToRun === "wb_dungeon" || stageToRun === (bridge.worldBossStage || "ant_nest") || !!matchedBossByStage;
       const manualBossMode = stageToRun === "wb_world" ? "world" : (stageToRun === "wb_dungeon" ? "dungeon" : (matchedBossByStage ? matchedBossByStage.mode : "dungeon"));
       const manualBossInfo = bossCatalogModes.find((m) => m.mode === manualBossMode) || null;
+      const isFloorRaidRun = (Array.isArray(bridge && bridge.floorRaids) && bridge.floorRaids.includes(stageToRun))
+        || !!(bridge && bridge.scripts && bridge.scripts[stageToRun] && bridge.scripts[stageToRun].raidFloors);
       const launchOpts = isManualBoss
         ? { bossMode: manualBossMode, stageId: (manualBossInfo && manualBossInfo.stageId) || (bridge && typeof bridge.bossStage === "function" && bridge.bossStage(manualBossMode)) || (bridge.worldBossStage || "ant_nest") }
-        : null;
+        : (isFloorRaidRun ? { raidLevel: farmCfg.raidLevel } : null);
       if (isManualBoss) {
         farmRuntime.boss.inBossRun = true;
         farmRuntime.boss.activeMode = launchOpts.bossMode;
@@ -1877,10 +1888,11 @@
         }
         return;
       }
+      const raidLvNames = ["簡單", "標準", "困難", "噩夢"];
       farmRuntime.phase = "playing";
       farmRuntime.phaseNote = isManualBoss
         ? `攻略 ${farmRuntime.boss.activeTitle} 中（MVP 最優先）`
-        : `掛機中 · 第 ${farmRuntime.runsDone + 1} 場${farmCfg.bossSchedEnabled ? "（背景監控開王）" : ""}`;
+        : `掛機中 · 第 ${farmRuntime.runsDone + 1} 場${isFloorRaidRun ? `（大型遠征：${raidLvNames[farmCfg.raidLevel] || "標準"}）` : ""}${farmCfg.bossSchedEnabled ? "（背景監控開王）" : ""}`;
       const now = performance.now();
       farmRuntime.lastRafAdvanceAt = now;
       farmRuntime.lastWorkerPumpAt = now;
@@ -6520,9 +6532,19 @@
       : "開始自動掛機";
 
     const normalList = entries.filter((e) => e.group === "normal");
+    const raidList = entries.filter((e) => e.group === "raid");
     const seasonList = entries.filter((e) => e.group === "season");
     const specialList = entries.filter((e) => e.group === "special");
     const wbList = entries.filter((e) => e.group === "worldboss");
+    const raidLevelDefs = (globalThis.__RO_MOD_BRIDGE && Array.isArray(globalThis.__RO_MOD_BRIDGE.raidLevels) && globalThis.__RO_MOD_BRIDGE.raidLevels.length >= 4)
+      ? globalThis.__RO_MOD_BRIDGE.raidLevels
+      : [
+          { name: "簡單", note: "略高於五人強度", hp: 5, boss: 8, damage: 2, loot: 1 },
+          { name: "標準", note: "約五人強度的 2 倍", hp: 8.2, boss: 13.4, damage: 2.5, loot: 2 },
+          { name: "困難", note: "約五人強度的 3 倍", hp: 11.6, boss: 18.8, damage: 3.2, loot: 3, rolls: 1 },
+          { name: "噩夢", note: "約五人強度的 4 倍", hp: 16.5, boss: 26.7, damage: 4.2, loot: 5, rolls: 2, blink: true },
+        ];
+    const curRaidLv = raidLevelDefs[farmCfg.raidLevel] || raidLevelDefs[1];
 
     const optGroup = (label, arr) =>
       arr.length
@@ -6628,11 +6650,19 @@
           <span style="min-width:60px">目標副本</span>
           <select id="rm-farm-stage" style="flex:1" ${farmRuntime.running || (farmCfg.bossSchedEnabled && farmCfg.bossSchedMode === "wait_only") ? "disabled" : ""}>
             ${optGroup("一般副本（依等級）", normalList)}
+            ${optGroup("大型遠征（3 層樓 · 可選 4 種難度）", raidList)}
             ${optGroup("活動副本", seasonList)}
             ${optGroup("特殊挑戰副本（刷全 MVP 成就推薦）", specialList)}
             ${optGroup("世界王／副本王（手動立即進場用）", wbList)}
           </select>
         </div>
+        <div class="rm-row">
+          <span>大型遠征難度</span>
+          <div class="rm-row" style="gap:4px;flex-wrap:wrap">
+            ${raidLevelDefs.map((lv, idx) => `<button type="button" class="rm-btn xs ${farmCfg.raidLevel === idx ? "" : "sub"}" data-farm-raid-level="${idx}" ${farmRuntime.running ? "disabled" : ""}>${esc(lv.name)}（掉寶×${lv.loot}）</button>`).join("")}
+          </div>
+        </div>
+        <div class="rm-muted">大型遠征（深淵湖／無名島修道院）選用「<b>${esc(curRaidLv.name)}</b>」：${esc(curRaidLv.note)} · 普怪 HP ×${curRaidLv.hp} · 頭目 HP ×${curRaidLv.boss} · 傷害 ×${curRaidLv.damage} · 戰利品 ×${curRaidLv.loot}${curRaidLv.rolls ? ` · 頭目多判定 ${curRaidLv.rolls} 次掉寶` : ""}${curRaidLv.blink ? " · 頭目會瞬移" : ""}。</div>
         ${farmCfg.bossSchedEnabled && farmCfg.bossSchedMode === "wait_only" ? `<div class="rm-muted">目前為「模式 A：純等王」，啟動後將直接大廳待機等王，不刷一般副本。</div>` : ""}
         ${farmCfg.bossSchedEnabled && farmCfg.bossSchedMode === "interrupt" && curStage && curStage.group === "worldboss" ? `<div class="rm-warn-box">提示：模式 B 啟動時會自動挑選一般副本作為平時掛機目標，建議上方目標副本直接選你想平時刷的一般副本（例如古城監獄 2 樓）。</div>` : ""}
         ${curStage && curStage.group === "special" ? `<div class="rm-muted">全 MVP 挑戰副本：前 45 秒刷波利開 1 z 寶箱，1 分鐘後全場所有 MVP / Mini 同時登場，可直接掛機解 MVP 擊殺成就（本關無一般裝備掉落與角色經驗）。</div>` : ""}
@@ -7276,6 +7306,15 @@
           }
         }
         renderPanel();
+      });
+    });
+    panelEl.querySelectorAll("[data-farm-raid-level]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const lv = Number(btn.dataset.farmRaidLevel);
+        if (Number.isInteger(lv) && lv >= 0 && lv <= 3) {
+          saveFarmCfg({ raidLevel: lv });
+          renderPanel();
+        }
       });
     });
     panelEl.querySelector("#rm-farm-boss-probe")?.addEventListener("click", () => {
