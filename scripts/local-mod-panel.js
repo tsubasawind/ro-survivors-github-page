@@ -3109,6 +3109,30 @@
 
     let wantTarget = null;
     let wantPickup = null;
+    let goingRaidGate = false;
+
+    // 00. 大型遠征多層傳送點自動導航（如：無名島修道院 1F／B1 擊敗頭目後 90 秒內需抵達紅點傳送門）
+    //     頭目倒下時遊戲會自動 vacuum() 吸寶且換層會把殘餘掉落物帶到下一層，因此直接最高優先沿避牆路徑前往傳送點
+    const raidState = game.raid && game.raid.state;
+    const raidGate = raidState && raidState.gateAt > 0 && !raidState.moveAt ? game.raid.gate : null;
+    if (raidGate && Number.isFinite(raidGate.x) && Number.isFinite(raidGate.y)) {
+      const gateDist = Math.hypot(raidGate.x - px, raidGate.y - py);
+      const gateLeft = Math.max(0, Math.ceil((raidState.gateAt || 0) - (raidState.time || 0)));
+      goingRaidGate = true;
+      wantTarget = { x: raidGate.x, y: raidGate.y };
+      farmRuntime.pickupTrack = { ref: null, startedAt: 0, bestDist: Infinity, lastProgressAt: 0, stuckHits: 0 };
+      if (gateDist <= Math.max(18, (raidGate.r || 42) * 0.55) && (!hasLineClear || walk.lineClear(px, py, raidGate.x, raidGate.y))) {
+        farmRuntime.phaseNote = "已抵達傳送點 · 等待前往下一層";
+      } else {
+        farmRuntime.phaseNote = `前往下一層傳送點（剩 ${gateLeft}s · 距 ${Math.round(gateDist)}）`;
+      }
+    } else if (raidState && raidState.moveAt > 0) {
+      farmRuntime.navCache.at = 0;
+      if (farmRuntime.phase === "playing") {
+        const moveLeft = Math.max(0, Math.ceil((raidState.moveAt || 0) - (raidState.time || 0)));
+        farmRuntime.phaseNote = `傳送點已啟動 · ${moveLeft}s 後前往下一層`;
+      }
+    }
 
     const isBossFight = !!(game.wbRun || (farmRuntime.running && farmRuntime.boss && farmRuntime.boss.inBossRun));
     let potCount = 0;
@@ -3281,9 +3305,9 @@
       kobold_banner: "部落旗幟",
     };
 
-    // 0. 偵測全場高優先特殊目標（高難度修飾詞：薩滿施法者／薩滿圖騰／狗頭人旗幟；打王優先 MVP 時不干擾）
+    // 0. 偵測全場高優先特殊目標（高難度修飾詞：薩滿施法者／薩滿圖騰／狗頭人旗幟；打王優先 MVP 或正前往傳送點時不干擾）
     let specialTarget = null;
-    if (!mvpTarget && !inBossWarmup && farmCfg.prioritizeT3Objects && enemies.length) {
+    if (!goingRaidGate && !mvpTarget && !inBossWarmup && farmCfg.prioritizeT3Objects && enemies.length) {
       let bestSpecialScore = -1e12;
       for (let i = 0; i < enemies.length; i++) {
         const en = enemies[i];
@@ -3300,8 +3324,8 @@
       }
     }
 
-    // 1. 優先撿取重要掉落物與開得起的寶箱（打王前期快衝寶箱與磁鐵，鑽地空檔全圖搶發育；後期收窄半徑衝 DPS）
-    if (!phreeoniDodging && farmCfg.pickupPriority && pickups.length) {
+    // 1. 優先撿取重要掉落物與開得起的寶箱（打王前期快衝寶箱與磁鐵，鑽地空檔全圖搶發育；後期收窄半徑衝 DPS；前往傳送點時跳過）
+    if (!goingRaidGate && !phreeoniDodging && farmCfg.pickupPriority && pickups.length) {
       let hasLockedChest = false;
       if (!canAffordChest) {
         for (let i = 0; i < pickups.length; i++) {
@@ -3567,9 +3591,10 @@
       }
     }
 
-    // 5. 若正沿多段避牆路徑前往同一目標，保留現有路徑 450ms 不打斷轉彎
+    // 5. 若正沿多段避牆路徑前往同一目標，保留現有路徑不打斷轉彎（大型遠征傳送點延長快取至 2.4s，避免大圖頻繁重跑全圖尋路）
     const nc = farmRuntime.navCache;
-    if (Array.isArray(game.movePath) && game.movePath.length > 0 && now - nc.at < 450 && Math.hypot(wantTarget.x - nc.tx, wantTarget.y - nc.ty) < 28) {
+    const navKeepMs = goingRaidGate ? 2400 : 450;
+    if (Array.isArray(game.movePath) && game.movePath.length > 0 && now - nc.at < navKeepMs && Math.hypot(wantTarget.x - nc.tx, wantTarget.y - nc.ty) < 28) {
       return;
     }
 
