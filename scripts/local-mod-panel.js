@@ -1084,6 +1084,7 @@
     bossTargetModes: "both",
     bossTargetMvp: "all",
     bossMvpPriority: true,
+    bossDodgeControl: true,
     bossPostMoveMode: "chase",
     bossPotionTarget: 4,
     bossWarmupRange: 320,
@@ -1134,6 +1135,7 @@
         bossTargetModes,
         bossTargetMvp: typeof raw.bossTargetMvp === "string" && raw.bossTargetMvp ? raw.bossTargetMvp : "all",
         bossMvpPriority: raw.bossMvpPriority !== false,
+        bossDodgeControl: raw.bossDodgeControl !== false,
         bossPostMoveMode,
         bossPotionTarget: Math.floor(clampNum(raw.bossPotionTarget, 0, 10, 4)),
         bossWarmupRange: Math.round(clampNum(raw.bossWarmupRange, 160, 600, 320)),
@@ -3143,6 +3145,7 @@
     }
 
     let mvpTarget = null;
+    let mvpEnemy = null;
     if (isBossFight && farmCfg.bossMvpPriority && enemies.length) {
       let bestMvpD = Infinity;
       for (let i = 0; i < enemies.length; i++) {
@@ -3153,7 +3156,122 @@
         if (d < bestMvpD) {
           bestMvpD = d;
           mvpTarget = { x: en.x, y: en.y, dist: d, name: en.def.name || "MVP" };
+          mvpEnemy = en;
         }
+      }
+    }
+
+    // 0A. 皮里恩自動閃避強控／吸咬招式（大口吞食 4 秒吸氣＋紅區重咬擊飛、石化 4 秒預警＋6 秒定身停輸出）
+    //     不影響其他任何副本；同時提供 isPointInPhreeoniHazard()，防止貼王或撿球邏輯在招式結束前又走回危險區
+    const phreeoniSwallow = (farmCfg.bossDodgeControl && mvpEnemy && mvpEnemy.def && mvpEnemy.def.id === "phreeoni"
+      && mvpEnemy.swallow && !mvpEnemy.swallow.done && !(mvpEnemy.hiddenUntil > runSec))
+      ? (() => {
+          const half = 40 * Math.PI / 180;
+          const bRad = (mvpEnemy.def && mvpEnemy.def.radius) || 78;
+          const back = Math.max(122, bRad / Math.sin(half));
+          const ang = mvpEnemy.swallow.angle || 0;
+          return {
+            bx: mvpEnemy.x,
+            by: mvpEnemy.y,
+            bRad,
+            ang,
+            half,
+            back,
+            fx: mvpEnemy.x - Math.cos(ang) * back,
+            fy: mvpEnemy.y - Math.sin(ang) * back,
+            reach: 480 + back,
+          };
+        })()
+      : null;
+
+    const phreeoniStoneWarns = [];
+    if (farmCfg.bossDodgeControl && Array.isArray(game.__phreeoniWarns) && game.__phreeoniWarns.length) {
+      let writeIdx = 0;
+      for (let i = 0; i < game.__phreeoniWarns.length; i++) {
+        const w = game.__phreeoniWarns[i];
+        if (!w || !(w.until > runSec)) continue;
+        if (w.boss && (w.boss.dead || w.boss.removed)) continue;
+        game.__phreeoniWarns[writeIdx++] = w;
+        phreeoniStoneWarns.push(w);
+      }
+      game.__phreeoniWarns.length = writeIdx;
+    }
+
+    const inSwallowZone = (x, y, extraRad = 0.16, extraDist = 26) => {
+      if (!phreeoniSwallow) return false;
+      const dx = x - phreeoniSwallow.fx;
+      const dy = y - phreeoniSwallow.fy;
+      const d = Math.hypot(dx, dy);
+      if (d > phreeoniSwallow.reach + extraDist) return false;
+      if (Math.hypot(x - phreeoniSwallow.bx, y - phreeoniSwallow.by) <= phreeoniSwallow.bRad + 34) return true;
+      const diff = Math.abs(Math.atan2(Math.sin(Math.atan2(dy, dx) - phreeoniSwallow.ang), Math.cos(Math.atan2(dy, dx) - phreeoniSwallow.ang)));
+      return diff <= phreeoniSwallow.half + extraRad;
+    };
+    const inStoneWarn = (x, y, pad = 30) => {
+      for (let i = 0; i < phreeoniStoneWarns.length; i++) {
+        const w = phreeoniStoneWarns[i];
+        if (Math.hypot(x - w.x, y - w.y) <= w.r + pad) return w;
+      }
+      return null;
+    };
+    const isPhreeoniHazard = (x, y) => inSwallowZone(x, y, 0.14, 20) || !!inStoneWarn(x, y, 28);
+
+    let phreeoniDodging = false;
+    if (phreeoniSwallow && inSwallowZone(px, py)) {
+      const ang = phreeoniSwallow.ang;
+      const diff = Math.atan2(
+        Math.sin(Math.atan2(py - phreeoniSwallow.fy, px - phreeoniSwallow.fx) - ang),
+        Math.cos(Math.atan2(py - phreeoniSwallow.fy, px - phreeoniSwallow.fx) - ang)
+      );
+      const prefSide = diff >= 0 ? 1 : -1;
+      const safeR = Math.max(128, phreeoniSwallow.bRad + 50);
+      const deepInFront = Math.abs(diff) < 0.55 && Math.hypot(px - phreeoniSwallow.bx, py - phreeoniSwallow.by) < 230;
+      const offsets = deepInFront
+        ? [prefSide * 1.45, prefSide * 1.95, -prefSide * 1.45, -prefSide * 1.95, Math.PI]
+        : [prefSide * 1.95, -prefSide * 1.95, prefSide * 2.35, -prefSide * 2.35, Math.PI];
+      let bestSafe = null;
+      let bestScore = Infinity;
+      for (let i = 0; i < offsets.length; i++) {
+        const ta = ang + offsets[i];
+        const rTry = deepInFront && i < 4 ? safeR + 40 : safeR;
+        const tx = phreeoniSwallow.bx + Math.cos(ta) * rTry;
+        const ty = phreeoniSwallow.by + Math.sin(ta) * rTry;
+        if (inSwallowZone(tx, ty, 0.08, 10) || inStoneWarn(tx, ty, 24)) continue;
+        const wallPen = hasLineClear && !walk.lineClear(px, py, tx, ty) ? 340 : 0;
+        const sc = Math.hypot(tx - px, ty - py) + wallPen;
+        if (sc < bestScore) { bestScore = sc; bestSafe = { x: tx, y: ty }; }
+      }
+      if (!bestSafe) {
+        const ta = ang + prefSide * 1.95;
+        bestSafe = { x: phreeoniSwallow.bx + Math.cos(ta) * (safeR + 50), y: phreeoniSwallow.by + Math.sin(ta) * (safeR + 50) };
+      }
+      wantTarget = bestSafe;
+      phreeoniDodging = true;
+      farmRuntime.phaseNote = "閃避皮里恩：大口吞食（繞側後方輸出）";
+    } else if (phreeoniStoneWarns.length) {
+      const hitW = inStoneWarn(px, py, 30);
+      if (hitW) {
+        const safeR = hitW.r + 50;
+        const bossAx = mvpTarget ? mvpTarget.x : hitW.x;
+        const bossAy = mvpTarget ? mvpTarget.y : hitW.y;
+        let bestSafe = null;
+        let bestScore = Infinity;
+        for (let k = 0; k < 16; k++) {
+          const ta = (Math.PI * 2 * k) / 16;
+          const tx = hitW.x + Math.cos(ta) * safeR;
+          const ty = hitW.y + Math.sin(ta) * safeR;
+          if (inSwallowZone(tx, ty, 0.1, 14) || inStoneWarn(tx, ty, 22)) continue;
+          const wallPen = hasLineClear && !walk.lineClear(px, py, tx, ty) ? 360 : 0;
+          const sc = Math.hypot(tx - px, ty - py) + Math.hypot(tx - bossAx, ty - bossAy) * 0.65 + wallPen;
+          if (sc < bestScore) { bestScore = sc; bestSafe = { x: tx, y: ty }; }
+        }
+        if (!bestSafe) {
+          const away = Math.atan2(py - hitW.y, px - hitW.x);
+          bestSafe = { x: hitW.x + Math.cos(away) * safeR, y: hitW.y + Math.sin(away) * safeR };
+        }
+        wantTarget = bestSafe;
+        phreeoniDodging = true;
+        farmRuntime.phaseNote = "閃避皮里恩：石化紅圈（6 秒定身）";
       }
     }
 
@@ -3183,7 +3301,7 @@
     }
 
     // 1. 優先撿取重要掉落物與開得起的寶箱（打王前期快衝寶箱與磁鐵，鑽地空檔全圖搶發育；後期收窄半徑衝 DPS）
-    if (farmCfg.pickupPriority && pickups.length) {
+    if (!phreeoniDodging && farmCfg.pickupPriority && pickups.length) {
       let hasLockedChest = false;
       if (!canAffordChest) {
         for (let i = 0; i < pickups.length; i++) {
@@ -3396,6 +3514,15 @@
       return;
     }
 
+    // 2.5. 若玩家目前已在安全區外，但下一個貼王／撿球目標會把角色拉進皮里恩吞食扇形或石化紅圈，先原地安全輸出等招式結束
+    if (!phreeoniDodging && (phreeoniSwallow || phreeoniStoneWarns.length) && isPhreeoniHazard(wantTarget.x, wantTarget.y)) {
+      game.movePath = null;
+      st.at = 0;
+      farmRuntime.pickupTrack = { ref: null, startedAt: 0, bestDist: Infinity, lastProgressAt: 0, stuckHits: 0 };
+      farmRuntime.phaseNote = phreeoniSwallow ? "避開皮里恩大口吞食 · 側後方持續輸出" : "避開皮里恩石化圈 · 圈外持續輸出";
+      return;
+    }
+
     // 3. 追蹤目前撿寶目標：超過 3.6 秒無實質逼近直接暫時略過，防止死磕撿不到的掉落物
     const pt = farmRuntime.pickupTrack;
     if (wantPickup) {
@@ -3573,7 +3700,7 @@
 
   // ---------- 2.5.0 官方雲端資產上限健檢（對齊 server/game-security.sql） ----------
   const CLOUD_RARE_ITEMS = new Set([1124, 1131, 1133, 1138, 1222, 1261, 1262, 1265, 1304, 1370, 1413, 1466, 1528, 1530, 1557, 1558, 1613, 1722, 1734, 1812, 1813, 1913, 1964, 2107, 2108, 2115, 2254, 2255, 2256, 2282, 2311, 2353, 2357, 2367, 2410, 2418, 2419, 2507, 2515, 2614, 2629, 2630, 2678, 2679, 5013, 5038, 13001, 13156, 13160, 13303, 13435]);
-  const CLOUD_RARE_CARDS = new Set([4064, 4099, 4104, 4109, 4112, 4113, 4121, 4122, 4126, 4127, 4133, 4138, 4142, 4146, 4148, 4166, 4169, 4185, 4187, 4194, 4196, 4204, 4206, 4216, 4220, 4222, 4229, 4235, 4243, 4244, 4246, 4251, 4253, 4268, 4275, 4277, 4293, 4297, 4299, 4303, 4305, 4311, 4313, 4315, 4318, 4319, 4323, 4324, 4329, 4331, 4378, 4379, 4380, 4381, 4382, 4383, 4384, 4385, 4386, 4415, 4416, 4417, 4418, 4419, 4625, 4626, 95101, 95102]);
+  const CLOUD_RARE_CARDS = new Set([4064, 4099, 4104, 4109, 4112, 4113, 4121, 4122, 4126, 4127, 4133, 4138, 4142, 4145, 4146, 4148, 4166, 4169, 4185, 4187, 4194, 4196, 4204, 4206, 4216, 4220, 4222, 4229, 4235, 4243, 4244, 4246, 4251, 4253, 4268, 4275, 4277, 4293, 4297, 4299, 4303, 4305, 4311, 4313, 4315, 4318, 4319, 4323, 4324, 4329, 4331, 4378, 4379, 4380, 4381, 4382, 4383, 4384, 4385, 4386, 4415, 4416, 4417, 4418, 4419, 4435, 4436, 4437, 4438, 4439, 4440, 4441, 4625, 4626, 95101, 95102]);
   const CLOUD_LIMITS = {
     rare: 2000,
     kafra: 10000000,
@@ -6437,6 +6564,7 @@
           </select>
         </div>
         <label class="rm-chk"><input type="checkbox" data-farm-chk="bossMvpPriority" ${farmCfg.bossMvpPriority ? "checked" : ""}> 場內以 <b>MVP 為最優先打擊對象</b>（前期邊打王邊掃球開箱，達標自動切全力輸出）</label>
+        <label class="rm-chk"><input type="checkbox" data-farm-chk="bossDodgeControl" ${farmCfg.bossDodgeControl ? "checked" : ""}> 皮里恩自動閃避強控／吸咬招式（偵測「大口吞食」繞側後方不停輸出；偵測「石化紅圈」自動走位避開 6 秒定身）</label>
         <div class="rm-row">
           <span>成型後打王走位</span>
           <div class="rm-row" style="gap:4px;flex-wrap:wrap">
@@ -9080,7 +9208,7 @@
 
   function getDpsStageName(stageId) {
     const bridge = globalThis.__RO_MOD_BRIDGE;
-    if (stageId === "sograt_desert") return "副本王：蘇克拉特沙漠 (皮里恩)";
+    if (stageId === "sograt_desert") return "討伐戰：蘇克拉特沙漠 (皮里恩)";
     if (bridge && stageId === bridge.worldBossStage) return "世界王：蟻穴 (蟻后 Maya)";
     if (bridge && stageId === bridge.arenaId) return "全 MVP 挑戰副本";
     if (bridge && typeof bridge.stageName === "function") {

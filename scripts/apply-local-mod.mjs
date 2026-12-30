@@ -405,26 +405,28 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
-  // 22. 即時傷害監控：logDamage 串流掛鉤（紀錄近 5 秒滑動視窗 DPS）
+  // 22. 即時傷害監控：logDamage 串流掛鉤（紀錄近 5 秒滑動視窗 DPS；相容 2.15.0 神行太保自由保護 preserved 參數）
   results.push(
     applyReplace(
       out,
       "即時傷害監控：logDamage 串流掛鉤",
-      /logDamage\(([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)=\3\)\{const ([a-zA-Z_$][\w$]*)=\3;if\(\6<=0\)return;const ([a-zA-Z_$][\w$]*)=\1\?\?"otros";([\s\S]{0,260}?)&&this\.dmgMax\.set\(([a-zA-Z_$][\w$]*),\5\)\}/,
-      (_, e, t, s, n, o, i, r, mid, c) =>
-        `logDamage(${e},${t},${s},${n},${o}=${s}){const ${i}=${s};if(${i}<=0)return;const ${r}=${e}??"otros";${mid}&&this.dmgMax.set(${c},${o}),globalThis.__RO_MOD?.onDamageLog?.(this,${r},${t},${i},${o})}`
+      /logDamage\(([a-zA-Z_$][\w$]*),\s*([a-zA-Z_$][\w$]*),\s*([a-zA-Z_$][\w$]*),\s*([a-zA-Z_$][\w$]*),\s*([a-zA-Z_$][\w$]*)\s*=\s*\3(?:,\s*[a-zA-Z_$][\w$]*\s*=\s*false)?\)\s*\{([\s\S]{0,650}?)this\.dmgMax\.set\(([a-zA-Z_$][\w$]*),\s*\5\);?\s*\}/,
+      (full, srcVar, partVar, amtVar, hpVar, peakVar, body, keyVar) => {
+        const tailIdx = full.lastIndexOf("}");
+        return `${full.slice(0, tailIdx)}\n  globalThis.__RO_MOD?.onDamageLog?.(this,${srcVar},${partVar},${amtVar},${peakVar});\n}`;
+      }
     )
   );
   out = results.at(-1).code;
 
-  // 23. 即時傷害監控：對 Boss／世界王專屬傷害掛鉤（置於 if(!h){...} 內以安全讀取區域變數 C）
+  // 23. 即時傷害監控：對 Boss／世界王專屬傷害掛鉤（置於 if(!h){...} 內以安全讀取區域變數 C；相容 2.15.0 preserved 參數）
   results.push(
     applyReplace(
       out,
       "即時傷害監控：對王專屬傷害掛鉤",
-      /this\.logDamage\(([a-zA-Z_$][\w$]*)\.src,\1\.part\?\?"Golpe",([a-zA-Z_$][\w$]*)-([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)\.hp,\2\),\3&&this\.logDamage\("provoke","Golpe",\3,\4\.hp\)\}\4\.def\.boss==="mvp"&&!\4\.trap&&\(this\.mvpDealt\+=\2\)/,
-      (_, s, y, C, e) =>
-        `this.logDamage(${s}.src,${s}.part??"Golpe",${y}-${C},${e}.hp,${y}),${C}&&this.logDamage("provoke","Golpe",${C},${e}.hp),${e}.def.boss&&!${e}.trap&&globalThis.__RO_MOD?.onBossDamage?.(this,${s}.src,${s}.part??"Golpe",${y}-${C},${C},${e}.def.boss)}${e}.def.boss==="mvp"&&!${e}.trap&&(this.mvpDealt+=${y})`
+      /this\.logDamage\(([a-zA-Z_$][\w$]*)\.src,\1\.part\?\?"Golpe",([a-zA-Z_$][\w$]*)-([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)\.hp,\2(,[a-zA-Z_$][\w$.]*)?\),\3&&this\.logDamage\("provoke","Golpe",\3,\4\.hp\)\}\4\.def\.boss==="mvp"&&!\4\.trap&&\(this\.mvpDealt\+=\2\)/,
+      (_, s, y, C, e, extraArg) =>
+        `this.logDamage(${s}.src,${s}.part??"Golpe",${y}-${C},${e}.hp,${y}${extraArg || ""}),${C}&&this.logDamage("provoke","Golpe",${C},${e}.hp),${e}.def.boss&&!${e}.trap&&globalThis.__RO_MOD?.onBossDamage?.(this,${s}.src,${s}.part??"Golpe",${y}-${C},${C},${e}.def.boss)}${e}.def.boss==="mvp"&&!${e}.trap&&(this.mvpDealt+=${y})`
     )
   );
   out = results.at(-1).code;
@@ -485,6 +487,18 @@ function patchMainBundle(code) {
       /new MutationObserver\(\(\)=>\{document\.getElementById\("charselect"\)\.classList\.contains\("hidden"\)\|\|\(([a-zA-Z_$][\w$]*)\(\),([a-zA-Z_$][\w$]*)\(\)\)\}\)\.observe\(document\.getElementById\("charselect"\),\{attributes:!0,attributeFilter:\["class"\]\}\)/,
       (_, nFn, rVFn) =>
         `(()=>{const __csEl=document.getElementById("charselect");let __csHid=__csEl.classList.contains("hidden");new MutationObserver(()=>{const __now=__csEl.classList.contains("hidden");if(__now!==__csHid){__csHid=__now;__now||(${nFn}(),${rVFn}())}}).observe(__csEl,{attributes:!0,attributeFilter:["class"]})})()`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 29. 自動掛機打王防控：追蹤皮里恩長預警圓形石化紅圈（4s 預警、r=200，中招石化 6 秒停輸出），供自動掛機精準走出安全區
+  results.push(
+    applyReplace(
+      out,
+      "皮里恩石化預警圈追蹤",
+      /function ([a-zA-Z_$][\w$]*)\(([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)\)\{\s*(?:\/\/[^\n]*\n\s*)?const start = \4\.fixedWarning \? \2\.time : null;\s*if \(start === null\) \5 \/= bossAttackRate\(\3\);/,
+      (full, fn, gVar, bossVar, shapeVar, msVar) =>
+        `${full}\n  if(${bossVar}?.def?.id==="phreeoni"&&${shapeVar}?.kind==="circle"&&${msVar}>=2500){(${gVar}.__phreeoniWarns??=[]).push({x:${shapeVar}.x,y:${shapeVar}.y,r:${shapeVar}.r,until:${gVar}.time+${msVar}/1e3+.15,boss:${bossVar}});}`
     )
   );
   out = results.at(-1).code;
