@@ -25,14 +25,14 @@ function patchMainBundle(code) {
   let out = code;
   const results = [];
 
-  // 1. Base EXP 與 Job EXP 獨立倍率（不影響副本場內等級經驗）
+  // 1. Base EXP 與 Job EXP 獨立倍率（不影響副本場內等級經驗；相容 2.16.0 大型遠征 raidBaseMult）
   results.push(
     applyReplace(
       out,
       "Base/Job 經驗獨立倍率",
-      /kill\(([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)\)\{const ([a-zA-Z_$][\w$]*)=\2\*this\.baseMult\*([a-zA-Z_$][\w$]*)\(this\.level,\1\);this\.base\+=\3,\[this\.level,this\.exp\]=([a-zA-Z_$][\w$]*)\(this\.level,this\.exp,\3,([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)\),this\.jobCounted!==this\.job&&this\.addJob\(this\.job-this\.jobCounted\);const ([a-zA-Z_$][\w$]*)=this\.jobLevel-this\.jobCap,([a-zA-Z_$][\w$]*)=\3\*([a-zA-Z_$][\w$]*)\*this\.jobMult\*\(\8<0\?1:this\.jobDecay\*\*\(\8\+1\)\);this\.job\+=\9,this\.addJob\(\9\)\}/,
+      /kill\(([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)\)\{\s*(?:\/\/[^\n]*\n\s*)?const ([a-zA-Z_$][\w$]*)=\2\*this\.baseMult\*([a-zA-Z_$][\w$]*)\(this\.level,\1\)(?:,base=\3\*this\.raidBaseMult)?;\s*this\.base\+=(?:base|\3)[,;]\s*\[this\.level,this\.exp\]=([a-zA-Z_$][\w$]*)\(this\.level,this\.exp,(?:base|\3),([a-zA-Z_$][\w$]*),([a-zA-Z_$][\w$]*)\)[,;]\s*(?:if\(this\.jobCounted!==this\.job\)this\.addJob\(this\.job-this\.jobCounted\);|this\.jobCounted!==this\.job&&this\.addJob\(this\.job-this\.jobCounted\);)\s*const ([a-zA-Z_$][\w$]*)=this\.jobLevel-this\.jobCap,([a-zA-Z_$][\w$]*)=\3\*([a-zA-Z_$][\w$]*)\*this\.jobMult\*\(\8<0\?1:this\.jobDecay\*\*\(\8\+1\)\);this\.job\+=\9,this\.addJob\(\9\)\}/,
       (_, e, t, s, eb, Qu, Zr, kh, n, o, NL) =>
-        `kill(${e},${t}){const __m=globalThis.__RO_MOD?.get?.(),__raw=${t}*this.baseMult*${eb}(this.level,${e}),${s}=__raw*(__m?.baseExpMult??1);this.base+=${s},[this.level,this.exp]=${Qu}(this.level,this.exp,${s},${Zr},${kh}),this.jobCounted!==this.job&&this.addJob(this.job-this.jobCounted);const ${n}=this.jobLevel-this.jobCap,${o}=__raw*${NL}*this.jobMult*(${n}<0?1:this.jobDecay**(${n}+1))*(__m?.jobExpMult??1);this.job+=${o},this.addJob(${o})}`
+        `kill(${e},${t}){const __m=globalThis.__RO_MOD?.get?.(),${s}=${t}*this.baseMult*${eb}(this.level,${e}),base=${s}*(this.raidBaseMult??1)*(__m?.baseExpMult??1);this.base+=base;[this.level,this.exp]=${Qu}(this.level,this.exp,base,${Zr},${kh});if(this.jobCounted!==this.job)this.addJob(this.job-this.jobCounted);const ${n}=this.jobLevel-this.jobCap,${o}=${s}*${NL}*this.jobMult*(${n}<0?1:this.jobDecay**(${n}+1))*(__m?.jobExpMult??1);this.job+=${o},this.addJob(${o})}`
     )
   );
   out = results.at(-1).code;
@@ -620,6 +620,55 @@ function patchOfficialLoginBundle(code) {
   return { code: out, okCount: results.filter((r) => r.ok).length, total: results.length };
 }
 
+function patchWorldBossBundle(code) {
+  let out = code;
+  const results = [];
+
+  // 1. 修復原版 2.14.1 帳號 pid 寫入與讀取 key 不一致（寫裸 localStorage、讀 saveKey(PLAYER_KEY)）導致打完回去看特殊副本頁討伐點顯示 0
+  results.push(
+    applyReplace(
+      out,
+      "世界王／副本王：同步 access.pid 至雲端帳號 saveKey",
+      /try \{ localStorage\.setItem\(PLAYER_KEY, JSON\.stringify\(\{pid\}\)\); \} catch \{\}/,
+      `try { const __wbRaw = JSON.stringify({pid}); localStorage.setItem(PLAYER_KEY, __wbRaw); const __wbSk = globalThis.__RO_MOD_BRIDGE?.saveKey?.(PLAYER_KEY); if (__wbSk && __wbSk !== PLAYER_KEY) localStorage.setItem(__wbSk, __wbRaw); } catch {}`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 2. 讀取 worldBossPlayerId(ds) 時，若裸 localStorage 已有伺服器簽發的 32 碼 access.pid，優先同步回帳號存檔 key，立即修正歷史查詢顯示
+  results.push(
+    applyReplace(
+      out,
+      "世界王／副本王：查詢優先對齊伺服器 access.pid",
+      /export function worldBossPlayerId\(storage = globalThis\.localStorage, random = globalThis\.crypto\) \{\s*try \{\s*const saved = JSON\.parse\(storage\.getItem\(PLAYER_KEY\) \?\? "null"\);\s*if \(typeof saved\?\.pid === "string" && \/\^\[A-Za-z0-9_-\]\{16,40\}\$\/\.test\(saved\.pid\)\) return saved\.pid;\s*\} catch \{\}/,
+      `export function worldBossPlayerId(storage = globalThis.localStorage, random = globalThis.crypto) {
+  try {
+    const rawSaved = JSON.parse(globalThis.localStorage?.getItem(PLAYER_KEY) ?? "null");
+    const saved = JSON.parse(storage.getItem(PLAYER_KEY) ?? "null");
+    if (typeof rawSaved?.pid === "string" && /^[A-Za-z0-9_-]{32}$/.test(rawSaved.pid) && rawSaved.pid !== saved?.pid) {
+      try { storage.setItem(PLAYER_KEY, JSON.stringify({ pid: rawSaved.pid })); } catch {}
+      return rawSaved.pid;
+    }
+    if (typeof saved?.pid === "string" && /^[A-Za-z0-9_-]{16,40}$/.test(saved.pid)) return saved.pid;
+  } catch {}`
+    )
+  );
+  out = results.at(-1).code;
+
+  // 3. 特殊副本頁排行榜由前 5 名擴充顯示至前 10 名（伺服器原本就回傳前 10 名），方便直接看清前 10 落差
+  results.push(
+    applyReplace(
+      out,
+      "世界王／副本王：排行榜顯示擴為前 10 名",
+      /event\.top\.slice\(0, 5\)/,
+      `event.top.slice(0, 10)`
+    )
+  );
+  out = results.at(-1).code;
+
+  return { code: out, okCount: results.filter((r) => r.ok).length, total: results.length };
+}
+
 export function applyLocalMod(destination, { root = process.cwd(), rerenderSw = true } = {}) {
   const buildDir = join(destination, "build");
   if (!existsSync(buildDir)) throw new Error(`Missing build directory in ${destination}`);
@@ -674,6 +723,14 @@ export function applyLocalMod(destination, { root = process.cwd(), rerenderSw = 
     const res = patchOfficialLoginBundle(readFileSync(officialLoginPath, "utf8"));
     writeFileSync(officialLoginPath, res.code, "utf8");
     console.log(`[local-mod] official-login.js 完成 ${res.okCount}/${res.total} 項補丁`);
+  }
+
+  // 對 standalone-world-boss.js 套用討伐點 access.pid 同步修復與前 10 名排行顯示
+  const worldBossPath = join(destination, "standalone-world-boss.js");
+  if (existsSync(worldBossPath)) {
+    const res = patchWorldBossBundle(readFileSync(worldBossPath, "utf8"));
+    writeFileSync(worldBossPath, res.code, "utf8");
+    console.log(`[local-mod] standalone-world-boss.js 完成 ${res.okCount}/${res.total} 項補丁`);
   }
 
   // 重新渲染 sw.js 快取清單（先還原原始含 placeholder 的 sw.js）

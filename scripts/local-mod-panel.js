@@ -1191,6 +1191,7 @@
     stuck: { x: 0, y: 0, at: 0, detourUntil: 0, tx: 0, ty: 0 },
     skipPickups: new WeakMap(),
     pickupTrack: { ref: null, startedAt: 0, bestDist: Infinity, lastProgressAt: 0, stuckHits: 0 },
+    phreeoniSwallowTrack: { ref: null, startedAt: 0 },
     navCache: { tx: 0, ty: 0, at: 0 },
     restartTimer: 0,
     worker: null,
@@ -3197,15 +3198,23 @@
       }
     }
 
-    // 0A. 皮里恩自動閃避強控／吸咬招式（大口吞食 4 秒吸氣＋紅區重咬擊飛、石化 4 秒預警＋6 秒定身停輸出）
-    //     不影響其他任何副本；同時提供 isPointInPhreeoniHazard()，防止貼王或撿球邏輯在招式結束前又走回危險區
+    // 0A. 皮里恩自動閃避強控／吸咬招式（全職業極限輸出優化版）：
+    //     - 「大口吞食」（4 秒吸氣）：前 2.65 秒留正面扇形白賺 +50% 嘴巴獨立增傷（遠程站紅咬區外穩輸出），
+    //       剩最後 1.35 秒時若仍在嘴前紅咬區才精準閃出，零被咬擊飛且全職業吃滿 +50% 嘴巴增傷！
+    //     - 「石化紅圈」（4 秒預警、r=200）：自動走出安全圈外並鎖定不回頭踩圈，杜絕 6 秒停輸出！
     const phreeoniSwallow = (farmCfg.bossDodgeControl && mvpEnemy && mvpEnemy.def && mvpEnemy.def.id === "phreeoni"
       && mvpEnemy.swallow && !mvpEnemy.swallow.done && !(mvpEnemy.hiddenUntil > runSec))
       ? (() => {
+          const stw = farmRuntime.phreeoniSwallowTrack;
+          if (stw.ref !== mvpEnemy.swallow) {
+            stw.ref = mvpEnemy.swallow;
+            stw.startedAt = runSec;
+          }
           const half = 40 * Math.PI / 180;
           const bRad = (mvpEnemy.def && mvpEnemy.def.radius) || 78;
           const back = Math.max(122, bRad / Math.sin(half));
           const ang = mvpEnemy.swallow.angle || 0;
+          const elapsed = Math.max(0, runSec - stw.startedAt);
           return {
             bx: mvpEnemy.x,
             by: mvpEnemy.y,
@@ -3215,10 +3224,18 @@
             back,
             fx: mvpEnemy.x - Math.cos(ang) * back,
             fy: mvpEnemy.y - Math.sin(ang) * back,
-            reach: 480 + back,
+            biteReach: 170 + back,
+            windReach: 480 + back,
+            elapsed,
+            biteImminent: elapsed >= 2.65,
           };
         })()
-      : null;
+      : (() => {
+          if (farmRuntime.phreeoniSwallowTrack.ref) {
+            farmRuntime.phreeoniSwallowTrack = { ref: null, startedAt: 0 };
+          }
+          return null;
+        })();
 
     const phreeoniStoneWarns = [];
     if (farmCfg.bossDodgeControl && Array.isArray(game.__phreeoniWarns) && game.__phreeoniWarns.length) {
@@ -3233,12 +3250,12 @@
       game.__phreeoniWarns.length = writeIdx;
     }
 
-    const inSwallowZone = (x, y, extraRad = 0.16, extraDist = 26) => {
+    const inSwallowBite = (x, y, extraRad = 0.14, extraDist = 28) => {
       if (!phreeoniSwallow) return false;
       const dx = x - phreeoniSwallow.fx;
       const dy = y - phreeoniSwallow.fy;
       const d = Math.hypot(dx, dy);
-      if (d > phreeoniSwallow.reach + extraDist) return false;
+      if (d > phreeoniSwallow.biteReach + extraDist) return false;
       if (Math.hypot(x - phreeoniSwallow.bx, y - phreeoniSwallow.by) <= phreeoniSwallow.bRad + 34) return true;
       const diff = Math.abs(Math.atan2(Math.sin(Math.atan2(dy, dx) - phreeoniSwallow.ang), Math.cos(Math.atan2(dy, dx) - phreeoniSwallow.ang)));
       return diff <= phreeoniSwallow.half + extraRad;
@@ -3250,10 +3267,33 @@
       }
       return null;
     };
-    const isPhreeoniHazard = (x, y) => inSwallowZone(x, y, 0.14, 20) || !!inStoneWarn(x, y, 28);
+    const isPhreeoniHazard = (x, y) => (phreeoniSwallow && phreeoniSwallow.biteImminent && inSwallowBite(x, y, 0.14, 24)) || !!inStoneWarn(x, y, 28);
 
     let phreeoniDodging = false;
-    if (phreeoniSwallow && inSwallowZone(px, py)) {
+    if (phreeoniStoneWarns.length && inStoneWarn(px, py, 30)) {
+      const hitW = inStoneWarn(px, py, 30);
+      const safeR = hitW.r + 50;
+      const bossAx = mvpTarget ? mvpTarget.x : hitW.x;
+      const bossAy = mvpTarget ? mvpTarget.y : hitW.y;
+      let bestSafe = null;
+      let bestScore = Infinity;
+      for (let k = 0; k < 16; k++) {
+        const ta = (Math.PI * 2 * k) / 16;
+        const tx = hitW.x + Math.cos(ta) * safeR;
+        const ty = hitW.y + Math.sin(ta) * safeR;
+        if ((phreeoniSwallow && phreeoniSwallow.biteImminent && inSwallowBite(tx, ty, 0.1, 18)) || inStoneWarn(tx, ty, 22)) continue;
+        const wallPen = hasLineClear && !walk.lineClear(px, py, tx, ty) ? 360 : 0;
+        const sc = Math.hypot(tx - px, ty - py) + Math.hypot(tx - bossAx, ty - bossAy) * 0.65 + wallPen;
+        if (sc < bestScore) { bestScore = sc; bestSafe = { x: tx, y: ty }; }
+      }
+      if (!bestSafe) {
+        const away = Math.atan2(py - hitW.y, px - hitW.x);
+        bestSafe = { x: hitW.x + Math.cos(away) * safeR, y: hitW.y + Math.sin(away) * safeR };
+      }
+      wantTarget = bestSafe;
+      phreeoniDodging = true;
+      farmRuntime.phaseNote = "閃避皮里恩：石化紅圈（6 秒定身）";
+    } else if (phreeoniSwallow && phreeoniSwallow.biteImminent && inSwallowBite(px, py)) {
       const ang = phreeoniSwallow.ang;
       const diff = Math.atan2(
         Math.sin(Math.atan2(py - phreeoniSwallow.fy, px - phreeoniSwallow.fx) - ang),
@@ -3261,21 +3301,29 @@
       );
       const prefSide = diff >= 0 ? 1 : -1;
       const safeR = Math.max(128, phreeoniSwallow.bRad + 50);
-      const deepInFront = Math.abs(diff) < 0.55 && Math.hypot(px - phreeoniSwallow.bx, py - phreeoniSwallow.by) < 230;
-      const offsets = deepInFront
-        ? [prefSide * 1.45, prefSide * 1.95, -prefSide * 1.45, -prefSide * 1.95, Math.PI]
-        : [prefSide * 1.95, -prefSide * 1.95, prefSide * 2.35, -prefSide * 2.35, Math.PI];
-      let bestSafe = null;
-      let bestScore = Infinity;
+      const frontSafeR = Math.max(225, phreeoniSwallow.bRad + 120);
+      const distBoss = Math.hypot(px - phreeoniSwallow.bx, py - phreeoniSwallow.by);
+      const candidates = [];
+      // 遠距／已在正面中距（距王 > 135）：直接往正面退一步出紅咬區，同時保留 +50% 嘴巴增傷
+      if (distBoss > 135 || bossPostMove === "kite" || bossPostMove === "stand") {
+        candidates.push(
+          { x: phreeoniSwallow.bx + Math.cos(ang + diff * 0.6) * frontSafeR, y: phreeoniSwallow.by + Math.sin(ang + diff * 0.6) * frontSafeR },
+          { x: phreeoniSwallow.bx + Math.cos(ang) * (frontSafeR + 18), y: phreeoniSwallow.by + Math.sin(ang) * (frontSafeR + 18) }
+        );
+      }
+      const offsets = [prefSide * 1.85, -prefSide * 1.85, prefSide * 2.25, -prefSide * 2.25, Math.PI];
       for (let i = 0; i < offsets.length; i++) {
         const ta = ang + offsets[i];
-        const rTry = deepInFront && i < 4 ? safeR + 40 : safeR;
-        const tx = phreeoniSwallow.bx + Math.cos(ta) * rTry;
-        const ty = phreeoniSwallow.by + Math.sin(ta) * rTry;
-        if (inSwallowZone(tx, ty, 0.08, 10) || inStoneWarn(tx, ty, 24)) continue;
-        const wallPen = hasLineClear && !walk.lineClear(px, py, tx, ty) ? 340 : 0;
-        const sc = Math.hypot(tx - px, ty - py) + wallPen;
-        if (sc < bestScore) { bestScore = sc; bestSafe = { x: tx, y: ty }; }
+        candidates.push({ x: phreeoniSwallow.bx + Math.cos(ta) * safeR, y: phreeoniSwallow.by + Math.sin(ta) * safeR });
+      }
+      let bestSafe = null;
+      let bestScore = Infinity;
+      for (let i = 0; i < candidates.length; i++) {
+        const cPt = candidates[i];
+        if (inSwallowBite(cPt.x, cPt.y, 0.08, 12) || inStoneWarn(cPt.x, cPt.y, 24)) continue;
+        const wallPen = hasLineClear && !walk.lineClear(px, py, cPt.x, cPt.y) ? 340 : 0;
+        const sc = Math.hypot(cPt.x - px, cPt.y - py) + wallPen;
+        if (sc < bestScore) { bestScore = sc; bestSafe = cPt; }
       }
       if (!bestSafe) {
         const ta = ang + prefSide * 1.95;
@@ -3283,31 +3331,17 @@
       }
       wantTarget = bestSafe;
       phreeoniDodging = true;
-      farmRuntime.phaseNote = "閃避皮里恩：大口吞食（繞側後方輸出）";
-    } else if (phreeoniStoneWarns.length) {
-      const hitW = inStoneWarn(px, py, 30);
-      if (hitW) {
-        const safeR = hitW.r + 50;
-        const bossAx = mvpTarget ? mvpTarget.x : hitW.x;
-        const bossAy = mvpTarget ? mvpTarget.y : hitW.y;
-        let bestSafe = null;
-        let bestScore = Infinity;
-        for (let k = 0; k < 16; k++) {
-          const ta = (Math.PI * 2 * k) / 16;
-          const tx = hitW.x + Math.cos(ta) * safeR;
-          const ty = hitW.y + Math.sin(ta) * safeR;
-          if (inSwallowZone(tx, ty, 0.1, 14) || inStoneWarn(tx, ty, 22)) continue;
-          const wallPen = hasLineClear && !walk.lineClear(px, py, tx, ty) ? 360 : 0;
-          const sc = Math.hypot(tx - px, ty - py) + Math.hypot(tx - bossAx, ty - bossAy) * 0.65 + wallPen;
-          if (sc < bestScore) { bestScore = sc; bestSafe = { x: tx, y: ty }; }
-        }
-        if (!bestSafe) {
-          const away = Math.atan2(py - hitW.y, px - hitW.x);
-          bestSafe = { x: hitW.x + Math.cos(away) * safeR, y: hitW.y + Math.sin(away) * safeR };
-        }
-        wantTarget = bestSafe;
+      farmRuntime.phaseNote = "閃避皮里恩：嘴前紅咬區（保住 +50% 輸出）";
+    } else if (phreeoniSwallow && !phreeoniSwallow.biteImminent && (bossPostMove === "kite" || bossPostMove === "stand") && inSwallowBite(px, py, 0.06, 10)) {
+      // 遠程模式在吸氣前段被拉進 170 紅區邊緣時，往正面後退保持在 220px 扇形內繼續狂吃 +50% 嘴巴增傷
+      const ang = phreeoniSwallow.ang;
+      const frontSafeR = Math.max(230, phreeoniSwallow.bRad + 125);
+      const tx = phreeoniSwallow.bx + Math.cos(ang) * frontSafeR;
+      const ty = phreeoniSwallow.by + Math.sin(ang) * frontSafeR;
+      if (!inStoneWarn(tx, ty, 24)) {
+        wantTarget = { x: tx, y: ty };
         phreeoniDodging = true;
-        farmRuntime.phaseNote = "閃避皮里恩：石化紅圈（6 秒定身）";
+        farmRuntime.phaseNote = "皮里恩吸氣 · 正面紅區外吃 +50% 嘴巴增傷";
       }
     }
 
@@ -3346,8 +3380,10 @@
         }
       }
       const bossPickR = clampNum(farmCfg.bossPickupRadius, 150, 900, 360);
+      const bossVisibleForDps = !!(mvpTarget && !(mvpEnemy && mvpEnemy.hiddenUntil > runSec));
       const baseMaxDist = mvpTarget ? bossPickR : (inBossWarmup ? 850 : (specialTarget ? 340 : 1400));
-      const chestMagnetBoostR = inBossWarmup ? Math.max(bossPickR, mvpTarget ? 650 : 850) : baseMaxDist;
+      // 成型全力打王且王正在場上可輸出時，寶箱／磁鐵／補肉只順手撿 150px 內，遠的留到王鑽地無敵空檔再搶撿，避免離王斷輸出與斷站立增傷
+      const tempPickupMaxR = (!inBossWarmup && bossVisibleForDps) ? Math.min(bossPickR, 150) : (inBossWarmup ? Math.max(bossPickR, mvpTarget ? 650 : 850) : baseMaxDist);
       let bestScore = -1e12;
       for (let i = 0; i < pickups.length; i++) {
         const pk = pickups[i];
@@ -3358,12 +3394,13 @@
           basePrio = 5000;
         } else if (pk.kind === "chest" && canAffordChest) {
           basePrio = inBossWarmup ? 5200 : 4600;
-          allowDist = chestMagnetBoostR;
+          allowDist = tempPickupMaxR;
         } else if (pk.kind === "magnet") {
           basePrio = inBossWarmup ? 5150 : 4200;
-          allowDist = chestMagnetBoostR;
+          allowDist = tempPickupMaxR;
         } else if (pk.kind === "meat" && lowHp) {
           basePrio = 4400;
+          allowDist = tempPickupMaxR;
         } else if (pk.kind === "zeny" && hasLockedChest && !specialTarget) {
           if (mvpTarget) {
             if (!inBossWarmup) continue;
@@ -3440,28 +3477,28 @@
       return bestGem;
     };
 
-    // 2A. 打王兩階段 AI：
-    //   - 前期（採集藥水未滿且未達保底）：在王的技能輸出圈（bossWarmupR）內「邊打王邊吃經驗球」，絕不躲王、絕不跑遠斷輸出；王鑽地空檔自動擴大至 850px 狂掃經驗球！
-    //   - 後期（採集藥水達標或觸發保底）：專心依 bossPostMove（預設貼王，可切換站樁／風箏／沿用）全力灌傷害衝排名！
+    // 2A. 打王兩階段 AI（全職業輸出強化版）：
+    //   - 貼王到位（<= 64px）即站停輸出，不無意義繞圈 → 讓弓手吃滿 +15% 站立增傷，法／祭／鍊／智／武僧地面技與近戰連擊 100% 壓死在王身上
+    let bossHoldPosition = false;
     if (!wantTarget && mvpTarget) {
       const kiteR = farmCfg.kiteRange || 170;
+      const bossHoldDist = Math.max(64, (mvpEnemy && mvpEnemy.def && mvpEnemy.def.radius ? mvpEnemy.def.radius * 0.65 : 56));
       if (inBossWarmup) {
         // 先掃「以王為中心、技能持續打得到王」輸出圈內的經驗球（順路且靠近王者優先）
         const g = pickBestGem(bossWarmupR * 2 + 120, mvpTarget.x, mvpTarget.y, bossWarmupR, 0.35);
         if (g) {
           wantTarget = { x: g.x, y: g.y };
           wantPickup = g;
-        } else if (mvpTarget.dist > 56) {
-          // 圈內經驗球吃乾淨 → 立刻貼回王身側壓滿輸出（不躲王）
+        } else if (mvpTarget.dist > bossHoldDist) {
           wantTarget = { x: mvpTarget.x, y: mvpTarget.y };
         } else {
-          const ang = Math.atan2(py - mvpTarget.y, px - mvpTarget.x) + 0.55;
-          wantTarget = { x: mvpTarget.x + Math.cos(ang) * 46, y: mvpTarget.y + Math.sin(ang) * 46 };
+          bossHoldPosition = true;
         }
       } else if (bossPostMove === "stand") {
-        // 成型原地站樁：只在伸手可及（140px）才微調吸球，其餘 100% 站樁輸出
-        const g = pickBestGem(140, mvpTarget.x, mvpTarget.y, 240);
+        // 成型原地站樁：只在伸手可及（130px）才微調吸球，其餘 100% 站樁輸出
+        const g = pickBestGem(130, mvpTarget.x, mvpTarget.y, 240);
         if (g) { wantTarget = { x: g.x, y: g.y }; wantPickup = g; }
+        else bossHoldPosition = true;
       } else if (bossPostMove === "kite") {
         if (mvpTarget.dist > kiteR * 1.18) {
           wantTarget = { x: mvpTarget.x, y: mvpTarget.y };
@@ -3469,16 +3506,15 @@
           const ang = Math.atan2(py - mvpTarget.y, px - mvpTarget.x);
           wantTarget = { x: mvpTarget.x + Math.cos(ang) * kiteR, y: mvpTarget.y + Math.sin(ang) * kiteR };
         } else {
-          const ang = Math.atan2(py - mvpTarget.y, px - mvpTarget.x) + 0.38;
-          wantTarget = { x: mvpTarget.x + Math.cos(ang) * kiteR, y: mvpTarget.y + Math.sin(ang) * kiteR };
+          // 處於理想風箏距離時直接停步輸出，兼吃站立增傷
+          bossHoldPosition = true;
         }
       } else {
-        // 預設貼王輸出（chase）：緊貼 MVP 46~56px，近距與範圍技能全吃滿
-        if (mvpTarget.dist > 56) {
+        // 預設貼王輸出（chase）：衝至王旁即原地停穩滿輸出，王移動超出範圍立刻跟上
+        if (mvpTarget.dist > bossHoldDist) {
           wantTarget = { x: mvpTarget.x, y: mvpTarget.y };
         } else {
-          const ang = Math.atan2(py - mvpTarget.y, px - mvpTarget.x) + 0.58;
-          wantTarget = { x: mvpTarget.x + Math.cos(ang) * 46, y: mvpTarget.y + Math.sin(ang) * 46 };
+          bossHoldPosition = true;
         }
       }
     } else if (!wantTarget && inBossWarmup) {
@@ -3487,7 +3523,7 @@
       if (g) { wantTarget = { x: g.x, y: g.y }; wantPickup = g; }
     }
 
-    if (!wantTarget) {
+    if (!wantTarget && !bossHoldPosition) {
       let nearest = null;
       let nearestDist = Infinity;
       let threatX = 0;
@@ -3530,11 +3566,8 @@
         }
       } else {
         if (nearest) {
-          if (nearest.dist > 52) {
+          if (nearest.dist > 56) {
             wantTarget = { x: nearest.x, y: nearest.y };
-          } else {
-            const ang = Math.atan2(py - nearest.y, px - nearest.x) + 0.65;
-            wantTarget = { x: nearest.x + Math.cos(ang) * 44, y: nearest.y + Math.sin(ang) * 44 };
           }
         } else {
           const g = pickBestGem(600);
