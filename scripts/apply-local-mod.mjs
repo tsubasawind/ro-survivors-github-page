@@ -229,14 +229,14 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
-  // 10. 自動選卡：onSkillDeity 掛鉤（自動給最優先已學技能領神祇，相容 2.2.0）
+  // 10. 自動選卡：onSkillDeity 掛鉤（自動給最優先已學技能領神祇，相容 2.2.0～2.17.0 battleShortcuts）
   results.push(
     applyReplace(
       out,
       "自動選卡：onSkillDeity 掛鉤",
-      /onSkillDeity:\s*\(?([a-zA-Z_$][\w$]*)\)?\s*=>\s*\{\s*const\s+([a-zA-Z_$][\w$]*)\s*=\s*([a-zA-Z_$][\w$]*);\s*if\s*\(wantsAutoDeity\(\2\)\)\s*\{\s*queueMicrotask\(\(\)\s*=>\s*\{\s*if\s*\(\3\s*!==\s*\2\s*\|\|\s*\2\.state\s*!==\s*"levelup"\s*\|\|\s*!\2\.needsSkillDeity\(\)\)\s*return;\s*const\s+([a-zA-Z_$][\w$]*)\s*=\s*pickSkillDeity\(\2,\s*\2\.skillDeitySkills\(\)\);\s*\4\s*&&\s*\(\2\.chooseSkillDeity\(\4\),\s*\2\.state\s*!==\s*"levelup"\s*&&\s*([a-zA-Z_$][\w$]*)\(\)\);?\s*\}\);\s*return;?\s*\}/,
-      (_, T, q, W, N, Ts) =>
-        `onSkillDeity:${T}=>{const ${q}=${W};if(globalThis.__RO_MOD?.wantsAutoDeity?.(${q})){queueMicrotask(()=>{${W}!==${q}||${q}.state!=="levelup"||!${q}.needsSkillDeity()||globalThis.__RO_MOD.handleSkillDeity(${q},${T},()=>${Ts}())});return}if(wantsAutoDeity(${q})){queueMicrotask(()=>{if(${W}!==${q}||${q}.state!=="levelup"||!${q}.needsSkillDeity())return;const ${N}=pickSkillDeity(${q},${q}.skillDeitySkills());${N}&&(${q}.chooseSkillDeity(${N}),${q}.state!=="levelup"&&${Ts}())});return}`
+      /onSkillDeity:\s*\(?([a-zA-Z_$][\w$]*)\)?\s*=>\s*\{\s*const\s+([a-zA-Z_$][\w$]*)\s*=\s*([a-zA-Z_$][\w$]*);\s*if\s*\(((?:[a-zA-Z_$][\w$]*\.)?)wantsAutoDeity\(\2\)\)\s*\{\s*queueMicrotask\(\(\)\s*=>\s*\{\s*if\s*\(\3\s*!==\s*\2\s*\|\|\s*\2\.state\s*!==\s*"levelup"\s*\|\|\s*!\2\.needsSkillDeity\(\)\)\s*return;\s*const\s+([a-zA-Z_$][\w$]*)\s*=\s*((?:[a-zA-Z_$][\w$]*\.)?)pickSkillDeity\(\2,\s*\2\.skillDeitySkills\(\)\);\s*\5\s*&&\s*\(\2\.chooseSkillDeity\(\5\),\s*\2\.state\s*!==\s*"levelup"\s*&&\s*([a-zA-Z_$][\w$]*)\(\)\);?\s*\}\);\s*return;?\s*\}/,
+      (_, T, q, W, wPrefix, N, pPrefix, Ts) =>
+        `onSkillDeity:${T}=>{const ${q}=${W};if(globalThis.__RO_MOD?.wantsAutoDeity?.(${q})){queueMicrotask(()=>{${W}!==${q}||${q}.state!=="levelup"||!${q}.needsSkillDeity()||globalThis.__RO_MOD.handleSkillDeity(${q},${T},()=>${Ts}())});return}if(${wPrefix}wantsAutoDeity(${q})){queueMicrotask(()=>{if(${W}!==${q}||${q}.state!=="levelup"||!${q}.needsSkillDeity())return;const ${N}=${pPrefix}pickSkillDeity(${q},${q}.skillDeitySkills());${N}&&(${q}.chooseSkillDeity(${N}),${q}.state!=="levelup"&&${Ts}())});return}`
     )
   );
   out = results.at(-1).code;
@@ -431,14 +431,14 @@ function patchMainBundle(code) {
   );
   out = results.at(-1).code;
 
-  // 24. 資產防護閥：倉庫寫入前攔截（卡普拉／粉塵軟封頂、卡片上限、裝備自動販賣／刪除與 6 維保留規則組）
+  // 24. 資產防護閥：倉庫寫入前攔截（卡普拉／粉塵軟封頂、卡片上限、裝備自動販賣／刪除與 6 維保留規則組；相容 2.17.0 Yo(stash, characters)）
   results.push(
     applyReplace(
       out,
       "資產防護閥：倉庫寫入攔截 (Yo)",
-      /function Yo\(([a-zA-Z_$][\w$]*)\)\s*\{\s*([a-zA-Z_$][\w$]*)\(\1\.inventory\);/,
-      (_, stashVar, kiFn) =>
-        `function Yo(${stashVar}) {\n  globalThis.__RO_MOD?.guardStashWrite?.(${stashVar}, typeof GI==="function"?GI:null, typeof Zm==="function"?Zm:null, typeof KP==="function"?KP:null);\n  ${kiFn}(${stashVar}.inventory);`
+      /function Yo\(([a-zA-Z_$][\w$]*)([^)]*)\)\s*\{\s*([a-zA-Z_$][\w$]*)\(\1\.inventory\);/,
+      (_, stashVar, restParams, kiFn) =>
+        `function Yo(${stashVar}${restParams}) {\n  globalThis.__RO_MOD?.guardStashWrite?.(${stashVar}, typeof GI==="function"?GI:null, typeof Zm==="function"?Zm:null, typeof KP==="function"?KP:null);\n  ${kiFn}(${stashVar}.inventory);`
     )
   );
   out = results.at(-1).code;
